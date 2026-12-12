@@ -987,6 +987,22 @@ printf '%s\n' \
 
 `--output-format` 可选 `text`、`json`、`stream-json`，任意输入格式都可以搭配任意输出格式。`--replay-user-messages` 需要 `stream-json` 输出，`--include-partial-messages` 同样需要 `stream-json` 输出。JSON 输入支持 `{"type":"control","action":"interrupt"}` 取消当前轮，`{"type":"control","action":"notification",...}` 在 Turn 内注入通知（见下文“运行期通知注入”），以及 `{"type":"control","action":"status","request_id":"..."}` 查询运行中进程的实时状态（见下文“运行期状态查询”）。
 
+结构化 Skill 加载（`load_skill`）：
+
+在 `--input-format json/stream-json` 下，user 消息可以带一个顶层 `load_skill` 字段，显式指定本轮要加载的已启用 Skill，不依赖对用户文本的斜杠解析。推荐写法如下（也兼容放在 `message` 内）：
+
+```bash
+printf '%s\n' \
+  '{"type":"user","content":"给出实现方案","load_skill":"in-your-own-words"}' \
+  | python3.13 main.py --input-format stream-json --output-format stream-json
+```
+
+- `load_skill` 必须是已启用 Skill 的精确名称；未知或已禁用的 Skill 会输出 `error` 事件（`--output-format stream-json` 时写入 stdout，其他输出格式写入 stderr），不启动本轮。
+- `disable-model-invocation: true` 的 Skill 可以通过该字段加载，因为这是用户或上游的主动调用；模型仍不能通过 `LoadSkill` 加载它。
+- `content` 可以为空；为空时使用 `/{skill_name}` 作为用户请求。
+- 该字段优先于 `content` 中的 `/skill-name` 文本；显式字段也不受内置命令名保留限制。
+- 纯文本输入模式不支持该字段；`system/init` 的 `capabilities.skill_load_channel` 为 `stream-json-skill-load-v1` 时表示支持。
+
 也可以直接使用纯文本逐行输入，每行是一轮：
 
 ```bash
@@ -1011,7 +1027,8 @@ printf '第一轮：记住暗号 7391\n第二轮：暗号是什么？\n' \
   "capabilities": {
     "configurable_paths": true,
     "skills_dirs_override": true,
-    "notification_channel": "stream-json-notification-v1"
+    "notification_channel": "stream-json-notification-v1",
+    "skill_load_channel": "stream-json-skill-load-v1"
   }
 }
 ```
@@ -1164,9 +1181,10 @@ headless 每轮请求前会执行与 TUI 相同的两层上下文压缩，并通
 当前限制：
 
 - 不提供 `--max-budget-usd`、`--max-turns`、`--max-tokens`，模型预算默认不设上限。
-- headless 不经过 TUI 斜杠命令层，`/skill` 等交互命令不会展开。
+- headless 不经过 TUI 斜杠命令层，`/skill` 等交互命令不会展开；需要显式加载 Skill 时使用 JSON 输入的 `load_skill` 字段。
 - `DelegateTasks`（发起子代理）在 headless 下完全禁止：不注册、不可调用；`AskUser` 在存在交互通道时自动注册，无通道时不注册。需要执行的任务由 Orchestrator 直接完成。
 - `--input-format stream-json` 目前只处理文本内容块。
+- `load_skill` 每条消息只能指定一个 Skill；需要依次加载多个 Skill 时请分成多轮发送。
 - 运行期通知注入仅支持 `--input-format stream-json`；交互模式继续使用 `Ctrl+G` 临时指令。
 
 ### 6.5 内置快捷命令（Slash Commands）

@@ -57,7 +57,7 @@ from utils.plan_mode import (
     is_plan_mode_command_allowed,
 )
 from utils.project_instructions import inject_project_instructions
-from utils.skills import SKILL_LOADER
+from utils.skills import SKILL_LOADER, SkillInvocationError
 from utils.tool_aliases import resolve_tool_name
 from utils.tool_validation import (
     ToolArgumentValidationError,
@@ -854,7 +854,12 @@ class AgentRuntime:
         self._handlers.clear()
         self._tool_models.clear()
 
-    async def run_turn(self, query: str) -> TurnResult:
+    async def run_turn(
+        self,
+        query: str,
+        *,
+        skill_name: str | None = None,
+    ) -> TurnResult:
         started = time.perf_counter()
         self._turn_injected_ids = set()
         self._handlers = {}
@@ -868,7 +873,23 @@ class AgentRuntime:
         self._turn_active = True
         try:
             self._activate_workspace()
-            self.messages.append({"role": "user", "content": query})
+            if skill_name is None:
+                recall_query = query
+                self.messages.append({"role": "user", "content": query})
+            else:
+                rendered = SKILL_LOADER.render_user_invocation(skill_name)
+                recall_query = query.strip() or f"/{skill_name}"
+                self.messages.append(
+                    {
+                        "role": "user",
+                        "content": f"{rendered}\n\nUser: {recall_query}",
+                        "message_metadata": {
+                            "display_content": recall_query,
+                            "skill_command": True,
+                            "skill_name": skill_name,
+                        },
+                    }
+                )
             client = self.llm_client_factory(
                 conversation_root=self.store.active_root,
             )
@@ -891,7 +912,7 @@ class AgentRuntime:
             self._prepare_messages(definitions)
             if any(message.get("role") == "user" for message in self.messages):
                 await self._compact(definitions)
-            await self._recall(query)
+            await self._recall(recall_query)
             inject_project_instructions(self.messages, paths.workdir())
             text, cancelled = await self._agent_loop(client, definitions)
             self._save()
@@ -908,6 +929,8 @@ class AgentRuntime:
                 usage=usage,
                 started=started,
             )
+        except SkillInvocationError:
+            raise
         except asyncio.CancelledError:
             with contextlib.suppress(Exception):
                 self._save()

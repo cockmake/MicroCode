@@ -18,6 +18,7 @@ from system.stream_cancel import (
     start_cancel_listener,
     stop_cancel_listener,
 )
+from utils.skills import SkillInvocationError
 
 _EOF = object()
 
@@ -54,17 +55,26 @@ class StreamJsonInputLoop:
                 return exit_code
             if self.stop_event is not None and self.stop_event.is_set():
                 return exit_code
+            raw_message = message
+            raw_skill_name = message.get("load_skill")
+            skill_name = raw_skill_name if isinstance(raw_skill_name, str) else None
             query = self._query_text(message)
-            if not query:
+            if not query and skill_name is None:
                 self._emit_error("用户消息没有可用的文本内容。")
                 continue
             if self.replay_user_messages and self.writer is not None:
-                self.writer.write_user_message(message)
+                self.writer.write_user_message(raw_message)
             start_cancel_listener()
             try:
                 if self.stop_event is not None and self.stop_event.is_set():
                     return exit_code
-                result = await self.runtime.run_turn(query)
+                if skill_name is None:
+                    result = await self.runtime.run_turn(query)
+                else:
+                    result = await self.runtime.run_turn(query, skill_name=skill_name)
+            except SkillInvocationError as exc:
+                self._emit_error(str(exc))
+                continue
             finally:
                 stop_cancel_listener()
             turn_exit_code = self._emit_result(result)
@@ -205,6 +215,13 @@ class StreamJsonInputLoop:
             if "content" not in payload:
                 return "error", "用户消息缺少 message 或 content。"
             message = {"role": "user", "content": payload["content"]}
+        load_skill = payload.get("load_skill")
+        if load_skill is None:
+            load_skill = message.get("load_skill")
+        if load_skill is not None:
+            if not isinstance(load_skill, str) or not load_skill.strip():
+                return "error", "load_skill 必须是非空字符串。"
+            message = {**message, "load_skill": load_skill.strip()}
         return "user", message
 
     @staticmethod

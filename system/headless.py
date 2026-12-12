@@ -307,6 +307,7 @@ class HeadlessRunner:
                 "skills_dirs_override": True,
                 "notification_channel": "stream-json-notification-v1",
                 "status_channel": "stream-json-status-v1",
+                "skill_load_channel": "stream-json-skill-load-v1",
             },
             "session_persisted": not self.options.no_session_persistence,
             "resumed": snapshot is not None,

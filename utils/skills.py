@@ -60,6 +60,10 @@ class LoadSkill(ToolArgumentsModel):
     )
 
 
+class SkillInvocationError(ValueError):
+    """Raised when an explicit user invocation cannot load the requested skill."""
+
+
 class SkillLoader:
     def __init__(
         self,
@@ -207,6 +211,17 @@ class SkillLoader:
         skill_name = command.removeprefix("/")
         skill = self.skills[skill_name]
         return f"{self._render_skill_content(skill_name, skill)}\n\nUser: {query}"
+
+    def render_user_invocation(self, name: str) -> str:
+        """Render an enabled Skill for an explicit user or upstream invocation."""
+        skill = self.skills.get(name)
+        if skill is None:
+            available = ", ".join(sorted(self.skills)) or "(none)"
+            raise SkillInvocationError(
+                f"Unknown or disabled skill '{name}'. "
+                f"Available enabled skills: {available}"
+            )
+        return self._render_skill_content(name, skill)
 
     def render_prompt_block(self) -> str:
         """Render a system-prompt block describing currently available skills."""

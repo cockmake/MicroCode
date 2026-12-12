@@ -1014,6 +1014,22 @@ Input and output formats are independent:
 
 `--output-format` accepts `text`, `json`, and `stream-json`, and any input format may be combined with any output format. `--replay-user-messages` and `--include-partial-messages` require `stream-json` output. JSON input supports `{"type":"control","action":"interrupt"}`, `{"type":"control","action":"notification",...}` for in-turn notification injection (see "Runtime notification injection" below), and `{"type":"control","action":"status","request_id":"..."}` for live status of the running process (see "Runtime status query" below).
 
+Structured skill loading (`load_skill`):
+
+With `--input-format json/stream-json`, a user message may carry a top-level `load_skill` field that explicitly loads an enabled skill for the turn, without relying on slash-command parsing. The canonical form is shown below (placing it inside `message` is also accepted):
+
+```bash
+printf '%s\n' \
+  '{"type":"user","content":"Give me an implementation plan","load_skill":"in-your-own-words"}' \
+  | python3.13 main.py --input-format stream-json --output-format stream-json
+```
+
+- `load_skill` must be the exact name of an enabled skill. An unknown or disabled skill produces an `error` event (on stdout with `--output-format stream-json`, otherwise on stderr) and does not start the turn.
+- Skills with `disable-model-invocation: true` can be loaded through this field because it represents an explicit user/upstream invocation; the model still cannot load them through `LoadSkill`.
+- `content` may be empty; the effective user request becomes `/{skill_name}`.
+- The field takes precedence over any `/skill-name` text in `content`, and is not blocked by reserved built-in command names.
+- Plain-text input does not support the field; `capabilities.skill_load_channel` in `system/init` is `stream-json-skill-load-v1` when it is available.
+
 Plain-text persistent mode is also available: explicitly passing `--input-format text` without `-p` treats every stdin line as one turn.
 
 ```bash
@@ -1038,7 +1054,8 @@ After a successful headless startup (single-turn `-p` or persistent mode, regard
   "capabilities": {
     "configurable_paths": true,
     "skills_dirs_override": true,
-    "notification_channel": "stream-json-notification-v1"
+    "notification_channel": "stream-json-notification-v1",
+    "skill_load_channel": "stream-json-skill-load-v1"
   }
 }
 ```
@@ -1191,9 +1208,10 @@ Exit codes: `0` success, `1` runtime error, `2` usage error, `3` config/model er
 Current limitations:
 
 - `--max-budget-usd`, `--max-turns`, and `--max-tokens` are intentionally not supported; model budgets are unlimited.
-- Headless mode bypasses the TUI slash-command layer, so commands such as `/skill` are not expanded.
+- Headless mode bypasses the TUI slash-command layer, so commands such as `/skill` are not expanded; use the JSON input `load_skill` field for explicit skill loading.
 - `DelegateTasks` (sub-agent spawning) is completely disabled in headless mode: it is neither registered nor callable. `AskUser` is registered automatically when an interaction channel exists and omitted otherwise. Work is executed directly by the Orchestrator.
 - `--input-format stream-json` currently accepts text content blocks only.
+- `load_skill` accepts one skill per message; send multiple turns to load more than one.
 - Runtime notification injection is available only with `--input-format stream-json`; interactive mode keeps using the `Ctrl+G` temporary instruction.
 
 ### 6.5 Built-in Slash Commands

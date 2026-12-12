@@ -8,6 +8,7 @@ import system.agent_runtime as runtime_module
 from system.agent_runtime import AgentRuntime
 from system.tool_registry import ToolRegistry
 from utils.conversations import ConversationStore
+from utils.skills import SkillInvocationError
 
 
 class FakeClient:
@@ -109,6 +110,75 @@ def test_run_turn_emits_text_and_persists_session(tmp_path):
     snapshot = store.load(store.active_path)
     assert snapshot.messages[-1] == {"role": "assistant", "content": "hello world"}
     assert snapshot.runtime is not None
+
+
+@pytest.mark.parametrize(
+    ("query", "expected_query"),
+    [("给出实现方案", "给出实现方案"), ("", "/demo")],
+)
+def test_run_turn_loads_explicit_skill(
+    tmp_path,
+    monkeypatch,
+    query,
+    expected_query,
+):
+    recall_queries = []
+
+    async def record_recall(value):
+        recall_queries.append(value)
+
+    monkeypatch.setattr(
+        runtime_module.SKILL_LOADER,
+        "render_user_invocation",
+        lambda name: f'<skill name="{name}">\nBODY\n</skill>',
+    )
+    runtime = AgentRuntime(
+        store=ConversationStore(tmp_path / "conversations"),
+        registry=ToolRegistry(include_ask_user=False),
+        llm_client_factory=lambda **kwargs: _fake_client([_done("ok")]),
+    )
+    monkeypatch.setattr(runtime, "_recall", record_recall)
+
+    result = asyncio.run(runtime.run_turn(query, skill_name="demo"))
+
+    users = [message for message in result.messages if message.get("role") == "user"]
+    assert users == [
+        {
+            "role": "user",
+            "content": (
+                f'<skill name="demo">\nBODY\n</skill>\n\nUser: {expected_query}'
+            ),
+            "message_metadata": {
+                "display_content": expected_query,
+                "skill_command": True,
+                "skill_name": "demo",
+            },
+        }
+    ]
+    assert recall_queries == [expected_query]
+    assert result.text == "ok"
+
+
+def test_run_turn_propagates_skill_invocation_error(tmp_path, monkeypatch):
+    def fail(name):
+        raise SkillInvocationError(f"Unknown or disabled skill '{name}'")
+
+    monkeypatch.setattr(
+        runtime_module.SKILL_LOADER,
+        "render_user_invocation",
+        fail,
+    )
+    runtime = AgentRuntime(
+        store=ConversationStore(tmp_path / "conversations"),
+        registry=ToolRegistry(include_ask_user=False),
+        llm_client_factory=lambda **kwargs: _fake_client([_done("unused")]),
+    )
+
+    with pytest.raises(SkillInvocationError):
+        asyncio.run(runtime.run_turn("hi", skill_name="missing"))
+
+    assert runtime.messages == []
+    assert runtime.is_turn_active() is False
 
 
 def test_run_turn_reports_missing_model(tmp_path):

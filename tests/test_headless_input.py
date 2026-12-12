@@ -3,21 +3,26 @@ import json
 import sys
 from io import StringIO
 
+import pytest
+
 from system.agent_runtime import TurnResult
 from system.headless_input import StreamJsonInputLoop, TextInputLoop
 from system.output_sinks import StreamJsonWriter
+from utils.skills import SkillInvocationError
 
 
 class FakeRuntime:
     def __init__(self):
         self.queries = []
+        self.skill_names = []
         self.notifications = []
 
     def enqueue_notification(self, notification):
         self.notifications.append(notification)
 
-    async def run_turn(self, query):
+    async def run_turn(self, query, *, skill_name=None):
         self.queries.append(query)
+        self.skill_names.append(skill_name)
         return TurnResult(text=query, session_id="conv_test", messages=[])
 
 
@@ -64,6 +69,117 @@ def test_stream_input_replays_user_messages(monkeypatch):
 
     assert [payload["type"] for payload in payloads] == ["user", "result"]
     assert payloads[0]["message"]["content"] == "hello"
+
+
+def test_parse_line_accepts_load_skill_field():
+    assert StreamJsonInputLoop._parse_line(
+        json.dumps({"type": "user", "content": "do it", "load_skill": " demo "})
+    ) == ("user", {"role": "user", "content": "do it", "load_skill": "demo"})
+
+
+def test_parse_line_accepts_nested_load_skill_field():
+    assert StreamJsonInputLoop._parse_line(
+        json.dumps(
+            {
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": "do it",
+                    "load_skill": "demo",
+                },
+            }
+        )
+    ) == ("user", {"role": "user", "content": "do it", "load_skill": "demo"})
+
+
+@pytest.mark.parametrize("value", ["", "   ", 1, True, []])
+def test_parse_line_rejects_invalid_load_skill(value):
+    kind, message = StreamJsonInputLoop._parse_line(
+        json.dumps({"type": "user", "content": "do it", "load_skill": value})
+    )
+
+    assert kind == "error"
+    assert "load_skill" in message
+
+
+def test_stream_input_passes_load_skill_to_runtime(monkeypatch):
+    exit_code, runtime, payloads = _run_loop(
+        monkeypatch,
+        [
+            json.dumps(
+                {"type": "user", "content": "给出实现方案", "load_skill": "demo"}
+            )
+        ],
+    )
+
+    assert exit_code == 0
+    assert runtime.queries == ["给出实现方案"]
+    assert runtime.skill_names == ["demo"]
+    assert payloads[0]["type"] == "result"
+    assert payloads[0]["result"] == "给出实现方案"
+
+
+def test_stream_input_allows_empty_content_with_load_skill(monkeypatch):
+    exit_code, runtime, payloads = _run_loop(
+        monkeypatch,
+        [json.dumps({"type": "user", "content": "", "load_skill": "demo"})],
+    )
+
+    assert exit_code == 0
+    assert runtime.queries == [""]
+    assert runtime.skill_names == ["demo"]
+    assert payloads[0]["type"] == "result"
+
+
+def test_stream_input_reports_skill_error_and_continues(monkeypatch):
+    class SkillErrorRuntime(FakeRuntime):
+        async def run_turn(self, query, *, skill_name=None):
+            self.queries.append(query)
+            self.skill_names.append(skill_name)
+            if skill_name is not None:
+                raise SkillInvocationError("Unknown or disabled skill 'missing'")
+            return TurnResult(text=query, session_id="conv_test", messages=[])
+
+    monkeypatch.setattr(
+        sys,
+        "stdin",
+        StringIO(
+            "\n".join(
+                [
+                    json.dumps(
+                        {"type": "user", "content": "hi", "load_skill": "missing"}
+                    ),
+                    json.dumps({"type": "user", "content": "ok"}),
+                ]
+            )
+            + "\n"
+        ),
+    )
+    stream = StringIO()
+    exit_code = asyncio.run(
+        StreamJsonInputLoop(
+            SkillErrorRuntime(),
+            StreamJsonWriter(stream, session_id="conv_test"),
+        ).run()
+    )
+
+    payloads = [json.loads(line) for line in stream.getvalue().splitlines()]
+    assert exit_code == 0
+    assert [payload["type"] for payload in payloads] == ["error", "result"]
+    assert "missing" in payloads[0]["error"]
+    assert payloads[1]["result"] == "ok"
+
+
+def test_stream_input_replays_load_skill_field(monkeypatch):
+    _, runtime, payloads = _run_loop(
+        monkeypatch,
+        [json.dumps({"type": "user", "content": "do it", "load_skill": "demo"})],
+        replay=True,
+    )
+
+    assert runtime.skill_names == ["demo"]
+    assert [payload["type"] for payload in payloads] == ["user", "result"]
+    assert payloads[0]["message"]["load_skill"] == "demo"
 
 
 def test_stream_input_reports_invalid_json_and_continues(monkeypatch):

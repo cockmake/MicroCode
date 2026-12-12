@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from utils import paths
-from utils.skills import SkillLoader
+from utils.skills import SkillInvocationError, SkillLoader
 
 
 class SkillLoaderTests(unittest.TestCase):
@@ -293,6 +293,44 @@ class SkillLoaderTests(unittest.TestCase):
             self.assertIsNotNone(expanded)
             self.assertIn("manual-only body", expanded)
             self.assertTrue(expanded.endswith("User: /manual-only 执行任务"))
+
+    def test_render_user_invocation_allows_manual_only_skills(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            skills_dir = root / "skills"
+            self._write_skill_with_frontmatter(
+                skills_dir, "manual-only", "disable-model-invocation: true\n"
+            )
+            loader = SkillLoader(skills_dir, root / "disabled_skills.json")
+
+            rendered = loader.render_user_invocation("manual-only")
+
+            self.assertTrue(rendered.startswith('<skill name="manual-only">'))
+            self.assertIn("manual-only body", rendered)
+
+    def test_render_user_invocation_rejects_unknown_and_disabled_skills(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            skills_dir = root / "skills"
+            config_file = root / "disabled_skills.json"
+            self._write_skill(skills_dir, "demo", "demo description")
+            loader = SkillLoader(skills_dir, config_file)
+
+            self.assertEqual(
+                loader.render_user_invocation("demo"),
+                loader.get_content("demo"),
+            )
+            with self.assertRaisesRegex(
+                SkillInvocationError, "Unknown or disabled skill 'missing'"
+            ):
+                loader.render_user_invocation("missing")
+
+            config_file.write_text('["demo"]', encoding="utf-8")
+            loader = SkillLoader(skills_dir, config_file)
+            with self.assertRaisesRegex(
+                SkillInvocationError, "Unknown or disabled skill 'demo'"
+            ):
+                loader.render_user_invocation("demo")
 
     def test_prompt_reports_no_skills_when_all_are_user_invocable_only(self):
         with tempfile.TemporaryDirectory() as temp_dir:

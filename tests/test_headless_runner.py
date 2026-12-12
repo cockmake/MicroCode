@@ -3,6 +3,7 @@ import logging
 import sys
 from io import StringIO
 from pathlib import Path
+from types import SimpleNamespace
 from typing import ClassVar
 
 import pytest
@@ -21,6 +22,8 @@ class FakeRuntime:
         self.kwargs = kwargs
         self.restored = None
         self.prompt = None
+        self.plan_mode = False
+        self.store = SimpleNamespace(active_id="conv_test", active_title=None)
         self.result = TurnResult(
             text="ok",
             session_id="conv_test",
@@ -33,6 +36,15 @@ class FakeRuntime:
 
     def close(self):
         pass
+
+    def messages_snapshot(self):
+        return []
+
+    def tool_definitions_snapshot(self):
+        return []
+
+    def is_turn_active(self):
+        return False
 
     async def run_turn(self, prompt):
         self.prompt = prompt
@@ -79,6 +91,7 @@ def test_text_mode_emits_init_json_then_answer(runner_env, capsys):
         "configurable_paths": True,
         "skills_dirs_override": True,
         "notification_channel": "stream-json-notification-v1",
+        "status_channel": "stream-json-status-v1",
     }
     assert set(init["config_paths"]) == {
         "shared_config_dir",
@@ -293,6 +306,58 @@ def test_stream_json_auto_enables_ask_user(runner_env, capsys, monkeypatch):
     assert FakeRuntime.instances[0].kwargs["ask_user_available"] is True
 
 
+def test_stream_json_status_control_returns_live_status(
+    runner_env, capsys, monkeypatch
+):
+    from system import live_status
+
+    monkeypatch.setattr(live_status, "get_current_model_config", lambda: None)
+    monkeypatch.setattr(live_status, "read_memory_records", lambda path: [])
+    monkeypatch.setattr(live_status, "SKILL_LOADER", SimpleNamespace(skills={}))
+    monkeypatch.setattr(
+        live_status,
+        "GLOBAL_MCP_MANAGER",
+        SimpleNamespace(
+            get_status_info=lambda: {"loaded_servers": [], "tool_count": 0}
+        ),
+    )
+    monkeypatch.setattr(live_status, "get_context_token_limit", lambda: 1_000)
+    monkeypatch.setattr(
+        live_status,
+        "estimate_token_breakdown",
+        lambda *args, **kwargs: {"user": 1},
+    )
+    monkeypatch.setattr(live_status.paths, "workdir", lambda: runner_env)
+    monkeypatch.setattr(
+        sys,
+        "stdin",
+        StringIO(
+            json.dumps(
+                {"type": "control", "action": "status", "request_id": "req-1"}
+            )
+            + "\n"
+        ),
+    )
+
+    result = headless_module.run_headless(
+        HeadlessOptions(
+            prompt=None,
+            input_format="stream-json",
+            output_format="stream-json",
+        )
+    )
+
+    lines = capsys.readouterr().out.splitlines()
+    init = json.loads(lines[0])
+    status = json.loads(lines[1])
+    assert result == 0
+    assert status["type"] == "status"
+    assert status["request_id"] == "req-1"
+    assert status["session_id"] == init["session_id"]
+    assert status["busy"] is False
+    assert status["session_turns"] == 0
+
+
 def test_init_declares_notification_channel(runner_env, capsys, monkeypatch):
     monkeypatch.setattr(sys, "stdin", StringIO(""))
 
@@ -309,6 +374,7 @@ def test_init_declares_notification_channel(runner_env, capsys, monkeypatch):
     assert init["capabilities"]["notification_channel"] == (
         "stream-json-notification-v1"
     )
+    assert init["capabilities"]["status_channel"] == "stream-json-status-v1"
 
 
 def test_auto_enables_ask_user_for_persistent_tty(monkeypatch):

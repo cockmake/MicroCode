@@ -18,6 +18,15 @@ class SkillLoaderTests(unittest.TestCase):
             encoding="utf-8",
         )
 
+    @staticmethod
+    def _write_skill_with_frontmatter(directory: Path, name: str, extra: str) -> None:
+        skill_dir = directory / name
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text(
+            f"---\nname: {name}\ndescription: {name} description\n{extra}---\n{name} body\n",
+            encoding="utf-8",
+        )
+
     def test_loads_unique_names_using_directory_priority(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
@@ -262,6 +271,85 @@ class SkillLoaderTests(unittest.TestCase):
             write_disabled.assert_called_once_with(
                 {"alpha", "removed-skill"}, config_file
             )
+
+    def test_disable_model_invocation_hides_skill_from_prompt_but_keeps_slash_command(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            skills_dir = root / "skills"
+            self._write_skill_with_frontmatter(
+                skills_dir, "manual-only", "disable-model-invocation: true\n"
+            )
+            loader = SkillLoader(skills_dir, root / "disabled_skills.json")
+
+            self.assertIn("manual-only", loader.skills)
+            self.assertNotIn("manual-only", loader.render_prompt_block())
+            self.assertNotIn("manual-only", loader.get_descriptions())
+            self.assertIn("user-invocable only", loader.get_content("manual-only"))
+            self.assertEqual(
+                loader.get_slash_commands(),
+                {"/manual-only": "manual-only description"},
+            )
+            expanded = loader.expand_slash_command("/manual-only 执行任务")
+            self.assertIsNotNone(expanded)
+            self.assertIn("manual-only body", expanded)
+            self.assertTrue(expanded.endswith("User: /manual-only 执行任务"))
+
+    def test_prompt_reports_no_skills_when_all_are_user_invocable_only(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            skills_dir = root / "skills"
+            self._write_skill_with_frontmatter(
+                skills_dir, "manual-only", "disable-model-invocation: true\n"
+            )
+            loader = SkillLoader(skills_dir, root / "disabled_skills.json")
+
+            prompt = loader.render_prompt_block()
+
+            self.assertIn("No skills are currently available in this workspace.", prompt)
+            self.assertNotIn("## Available Skills", prompt)
+            self.assertNotIn("manual-only", prompt)
+
+    def test_disabled_skills_config_takes_priority_over_model_invocation_flag(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            skills_dir = root / "skills"
+            config_file = root / "disabled_skills.json"
+            self._write_skill_with_frontmatter(
+                skills_dir, "manual-only", "disable-model-invocation: true\n"
+            )
+            config_file.write_text('["manual-only"]', encoding="utf-8")
+            loader = SkillLoader(skills_dir, config_file)
+
+            self.assertNotIn("manual-only", loader.skills)
+            self.assertEqual(loader.get_slash_commands(), {})
+            self.assertIsNone(loader.expand_slash_command("/manual-only 执行任务"))
+            self.assertNotIn("manual-only", loader.render_prompt_block())
+            self.assertIn(
+                "Unknown or disabled skill 'manual-only'",
+                loader.get_content("manual-only"),
+            )
+
+    def test_disable_model_invocation_accepts_boolean_aliases(self):
+        for value in ("true", "TRUE", "yes", "on", "1"):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as temp_dir:
+                root = Path(temp_dir)
+                skills_dir = root / "skills"
+                self._write_skill_with_frontmatter(
+                    skills_dir, "flagged", f"disable-model-invocation: {value}\n"
+                )
+                loader = SkillLoader(skills_dir, root / "disabled_skills.json")
+
+                self.assertIn("user-invocable only", loader.get_content("flagged"))
+        for value in ("false", "no", "off", "0", "unknown"):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as temp_dir:
+                root = Path(temp_dir)
+                skills_dir = root / "skills"
+                self._write_skill_with_frontmatter(
+                    skills_dir, "flagged", f"disable-model-invocation: {value}\n"
+                )
+                loader = SkillLoader(skills_dir, root / "disabled_skills.json")
+
+                self.assertIn('<skill name="flagged">', loader.get_content("flagged"))
 
     def test_switching_workspace_refreshes_disabled_skill_configuration(self):
         with tempfile.TemporaryDirectory() as temp_dir:

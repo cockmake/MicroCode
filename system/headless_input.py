@@ -32,6 +32,7 @@ class StreamJsonInputLoop:
         stop_event: asyncio.Event | None = None,
         write_result: Callable[[TurnResult], int] | None = None,
         ask_channel: AskUserChannel | None = None,
+        status_provider: Callable[[], dict[str, Any]] | None = None,
     ) -> None:
         self.runtime = runtime
         self.writer = writer
@@ -39,6 +40,7 @@ class StreamJsonInputLoop:
         self.stop_event = stop_event
         self._write_result = write_result
         self.ask_channel = ask_channel
+        self.status_provider = status_provider
         self._queue: asyncio.Queue[Any] = asyncio.Queue()
         self._loop: asyncio.AbstractEventLoop | None = None
 
@@ -124,6 +126,9 @@ class StreamJsonInputLoop:
                 if payload == "interrupt":
                     cancel_current_response()
                 continue
+            if kind == "status":
+                self._emit_status(payload)
+                continue
             if kind == "notification":
                 self._notify(payload)
                 continue
@@ -148,6 +153,29 @@ class StreamJsonInputLoop:
                 self.runtime.enqueue_notification, notification
             )
 
+    def _emit_status(self, request_id: str | None) -> None:
+        # This runs in the stdin reader thread on purpose: a status query must
+        # not wait for the agent turn or the event loop to become idle.
+        if self.status_provider is None:
+            self._emit_error("status 查询不可用。")
+            return
+        if self.writer is None:
+            self._emit_error("status 查询需要 --output-format stream-json。")
+            return
+        try:
+            status = self.status_provider()
+        except Exception as exc:
+            self._emit_error(f"读取状态失败: {exc}")
+            return
+        payload: dict[str, Any] = {
+            **status,
+            "type": "status",
+            "session_id": self.writer.session_id,
+        }
+        if request_id is not None:
+            payload["request_id"] = request_id
+        self.writer.write(payload)
+
     @staticmethod
     def _parse_line(line: str) -> tuple[str, Any]:
         try:
@@ -166,6 +194,9 @@ class StreamJsonInputLoop:
                 if not isinstance(notification, dict):
                     return "error", "control/notification 缺少有效的 notification 对象。"
                 return "notification", notification
+            if action == "status":
+                request_id = payload.get("request_id")
+                return "status", request_id if isinstance(request_id, str) else None
             return "error", f"未知 control action: {action}"
         if message_type not in (None, "user"):
             return "error", f"未知消息类型: {message_type}"

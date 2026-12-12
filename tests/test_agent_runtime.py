@@ -155,6 +155,34 @@ def test_cancel_current_response_cancels_running_turn(tmp_path, monkeypatch):
     assert result.text == ""
 
 
+def test_turn_snapshots_are_available_while_running(tmp_path):
+    store = ConversationStore(tmp_path / "conversations")
+    client = BlockingClient()
+
+    async def scenario():
+        runtime = AgentRuntime(
+            store=store,
+            registry=ToolRegistry(include_ask_user=False),
+            llm_client_factory=lambda **kwargs: client,
+        )
+        task = asyncio.create_task(runtime.run_turn("hi"))
+        await client.started.wait()
+
+        assert runtime.is_turn_active() is True
+        assert runtime.messages_snapshot()[-1] == {
+            "role": "user",
+            "content": "hi",
+        }
+        assert isinstance(runtime.tool_definitions_snapshot(), list)
+
+        task.cancel()
+        result = await task
+        assert result.cancelled is True
+        assert runtime.is_turn_active() is False
+
+    asyncio.run(scenario())
+
+
 def test_restore_loads_snapshot_messages(tmp_path):
     store = ConversationStore(tmp_path / "conversations")
     path = store.save_messages(

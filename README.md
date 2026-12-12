@@ -177,6 +177,8 @@ Team 模块支持：
 
 项目级禁用配置保存在 `workdir/.makecode/disabled_skills.json`，文件中只记录禁用技能的名称。命中该列表的技能不会注入主智能体或子智能体的 system prompt，也不能通过 `LoadSkill` 加载。可使用 `/skills-list` 打开交互面板，按名称或描述搜索、按启用状态过滤；面板中的操作先写入内存草稿，确认按钮会显示本次启用和禁用数量，只有用户确认后才一次性落盘，取消则丢弃草稿。
 
+技能的 `SKILL.md` frontmatter 还支持 `disable-model-invocation: true`，用于只允许用户显式调用的技能。该设置优先级低于 `disabled_skills.json`：技能若同时出现在禁用列表中，则完全不可感知，也不会出现在命令补全中；否则它不会进入主智能体或子智能体的 Skills Catalog，也不能通过 `LoadSkill` 加载，但仍会出现在 `/skills-list` 管理面板和斜杠命令补全中，并可直接通过 `/<skill-name> <query>` 触发。布尔字段兼容 `true/false`、`yes/no`、`on/off`、`1/0`（大小写不敏感）。
+
 默认行为：skills 摘要注入默认开启。关闭后，系统会显示 `skills已关闭`，并停止把技能目录摘要拼接到主/子智能体的`system prompt`
 后面。
 
@@ -983,7 +985,7 @@ printf '%s\n' \
 | `text` | stdin 每行一条文本消息 |
 | `json`（别名 `stream-json`） | stdin 每行一个 JSON 对象 |
 
-`--output-format` 可选 `text`、`json`、`stream-json`，任意输入格式都可以搭配任意输出格式。`--replay-user-messages` 需要 `stream-json` 输出，`--include-partial-messages` 同样需要 `stream-json` 输出。JSON 输入支持 `{"type":"control","action":"interrupt"}` 取消当前轮，以及 `{"type":"control","action":"notification",...}` 在 Turn 内注入通知（见下文“运行期通知注入”）。
+`--output-format` 可选 `text`、`json`、`stream-json`，任意输入格式都可以搭配任意输出格式。`--replay-user-messages` 需要 `stream-json` 输出，`--include-partial-messages` 同样需要 `stream-json` 输出。JSON 输入支持 `{"type":"control","action":"interrupt"}` 取消当前轮，`{"type":"control","action":"notification",...}` 在 Turn 内注入通知（见下文“运行期通知注入”），以及 `{"type":"control","action":"status","request_id":"..."}` 查询运行中进程的实时状态（见下文“运行期状态查询”）。
 
 也可以直接使用纯文本逐行输入，每行是一轮：
 
@@ -1104,6 +1106,41 @@ printf '%s\n' \
 
 通知通过事件循环安全入队（`loop.call_soon_threadsafe`），不会与 stdin 读取线程或 `AskUser` 的 `control_response` 处理竞争；`AskUser` 处于 pending 时，通知控制消息也不会被当作回答消费。
 
+运行期状态查询（`status channel`）：
+
+在 `--input-format stream-json --output-format stream-json` 的常驻会话中，外部客户端可以随时发送：
+
+```json
+{"type":"control","action":"status","request_id":"status_1"}
+```
+
+运行进程会在 stdout 回一行：
+
+```json
+{
+  "type": "status",
+  "request_id": "status_1",
+  "session_id": "conv_...",
+  "mode": "Act",
+  "model": {"model_id":"...","display_name":"api.example.com","reasoning_effort":"medium"},
+  "workdir": "/path/to/project",
+  "session_turns": 3,
+  "message_count": 10,
+  "memory_count": 2,
+  "skills_count": 12,
+  "mcp": {"loaded_servers": 1, "tool_count": 8, "config_servers": ["demo"]},
+  "tokens": {"breakdown": {"system": 1000}, "total": 15234, "threshold": 358400, "usage_percent": 4.3},
+  "busy": true,
+  "title": "..."
+}
+```
+
+- 由 stdin 读取线程直接处理，不进入 agent event loop；即使当前 Turn 正在生成或执行工具，也会立即返回，不会等 Turn 结束。
+- 不会启动新 Turn、追加消息、保存会话或触发 UI 事件；主循环不感知查询。
+- 需要 `--input-format stream-json` 与 `--output-format stream-json`；其他输出格式不支持，错误输出到 stderr。
+- `busy` 表示当前是否有 Turn 在执行；`tokens` 基于查询时的消息快照和当前工具定义估算，查询时会有一次 token 计算开销。
+- `system/init.capabilities.status_channel` 为 `stream-json-status-v1` 时支持该控制消息。
+
 `--allowedTools` / `--disallowedTools` 可进一步限制工具集合，支持具体工具名（如 `FileEdit`）或命名空间名（如 `File`、`Terminal`），`--disallowedTools` 优先。
 
 为兼容 Claude Code 的 `-p` 用法，prompt 也可以写成位置参数：`MakeCode -p --output-format json "问题"`，并允许 `-p` 与 `--input-format stream-json` 同时使用。`--permission-mode` 额外接受 `manual` 和 `dontAsk`（等价于 `default`），工具列表支持逗号分隔。
@@ -1112,7 +1149,7 @@ printf '%s\n' \
 
 - `text`：stdout 第一行是 `system/init` JSON，随后输出最终 assistant 文本；诊断信息走 stderr。
 - `json`：先输出一条 `system/init`，之后每轮输出一条 `result` 对象，包含 `result`、`session_id`、`usage`、`compactions`、`is_error`、`permission_denials`、`duration_ms`。
-- `stream-json`：逐行输出 `system/init`、`assistant_delta`（可选）、`assistant`、`tool_use`、`tool_result`、`compact`（压缩事件）、`result`。
+- `stream-json`：逐行输出 `system/init`、`assistant_delta`（可选）、`assistant`、`tool_use`、`tool_result`、`compact`（压缩事件）、`status`（状态查询响应）、`result`。
 
 headless 每轮请求前会执行与 TUI 相同的两层上下文压缩，并通过 `compact` 事件暴露。`json` 格式把这些事件收在 `result.compactions`；`stream-json` 还会实时输出。
 

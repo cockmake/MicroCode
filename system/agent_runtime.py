@@ -298,6 +298,8 @@ class AgentRuntime:
         self._system_prompt_cache: str | None = None
         self._turn_usage: dict[str, int] = {}
         self._turn_compactions: list[dict[str, Any]] = []
+        self._definitions: list[dict[str, Any]] = []
+        self._turn_active = False
         self._pending_injections: asyncio.Queue[_PendingInjection] = asyncio.Queue(
             maxsize=_INJECTION_QUEUE_MAXSIZE
         )
@@ -306,11 +308,23 @@ class AgentRuntime:
     def restore(self, snapshot: ConversationSnapshot) -> None:
         self.store.activate(snapshot)
         self.messages = list(snapshot.messages)
+        self._definitions = []
         self._activate_workspace()
 
     def reset(self) -> None:
         self.store.reset()
         self.messages = []
+        self._definitions = []
+        self._turn_active = False
+
+    def messages_snapshot(self) -> list[dict[str, Any]]:
+        return list(self.messages)
+
+    def tool_definitions_snapshot(self) -> list[dict[str, Any]]:
+        return list(self._definitions)
+
+    def is_turn_active(self) -> bool:
+        return self._turn_active
 
     def _emit(self, event: dict[str, Any]) -> None:
         if self.event_handler is None:
@@ -851,6 +865,7 @@ class AgentRuntime:
         response_task = asyncio.current_task()
         if response_task is not None:
             register_response_task(response_task)
+        self._turn_active = True
         try:
             self._activate_workspace()
             self.messages.append({"role": "user", "content": query})
@@ -865,6 +880,7 @@ class AgentRuntime:
                 llm_client=client,
                 plan_mode=self.plan_mode or is_plan_mode(),
             )
+            self._definitions = definitions
             self._handlers = self.registry.handlers(mcp_handlers)
             if (
                 not (self.plan_mode or is_plan_mode())
@@ -904,6 +920,7 @@ class AgentRuntime:
                 started=started,
             )
         finally:
+            self._turn_active = False
             if response_task is not None:
                 unregister_response_task(response_task)
             if client is not None:

@@ -392,6 +392,7 @@ def _skills_list() -> int:
     from utils import paths
     from utils.skill_catalog import (
         discover_skills,
+        is_model_invocation_disabled,
         read_disabled_skill_names,
         skill_directories,
     )
@@ -425,7 +426,12 @@ def _skills_list() -> int:
     for index, (name, skill) in enumerate(skills.items(), 1):
         description = _plain_text(skill["meta"]["description"])
         directory = Path(skill["path"]).parent.resolve()
-        status = "已禁用" if name in disabled_skill_names else "已启用"
+        if name in disabled_skill_names:
+            status = "已禁用"
+        elif is_model_invocation_disabled(skill["meta"]):
+            status = "仅手动调用"
+        else:
+            status = "已启用"
         print(f"  {index}. {_plain_text(name)} · {description} · {status}")
         print(f"     {directory}")
     return 0

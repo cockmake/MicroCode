@@ -9,6 +9,7 @@ from system.tui_types import TuiRegion
 from utils import paths
 from utils.skill_catalog import (
     discover_skills,
+    is_model_invocation_disabled,
     read_disabled_skill_names,
     skill_directories,
     write_disabled_skill_names,
@@ -141,13 +142,14 @@ class SkillLoader:
         self._load_all()
 
     def get_descriptions(self) -> str:
-        """Short descriptions for UI/system prompt injection."""
+        """Short descriptions for model-facing catalog injection."""
         self._load_all()
-        if not self.skills:
+        skills = self._model_invocable_skills()
+        if not skills:
             return "(no skills available)"
 
         lines = []
-        for i, (name, skill) in enumerate(self.skills.items(), 1):
+        for i, (name, skill) in enumerate(skills.items(), 1):
             meta = skill["meta"]
             desc = str(meta.get("description", "No description provided.")).strip()
             desc = desc.replace("\n", " ").replace("\r", "")
@@ -165,6 +167,13 @@ class SkillLoader:
             line += f"\n   - Directory: {Path(skill['path']).parent.absolute().as_posix()}"
             lines.append(line)
         return "\n".join(lines)
+
+    def _model_invocable_skills(self) -> dict[str, dict]:
+        return {
+            name: skill
+            for name, skill in self.skills.items()
+            if not is_model_invocation_disabled(skill["meta"])
+        }
 
     def get_slash_commands(self, reserved_commands: set[str] | None = None) -> dict[str, str]:
         """Return enabled Skills that can be addressed as slash commands."""
@@ -196,7 +205,8 @@ class SkillLoader:
         if command is None:
             return None
         skill_name = command.removeprefix("/")
-        return f"{self.get_content(skill_name)}\n\nUser: {query}"
+        skill = self.skills[skill_name]
+        return f"{self._render_skill_content(skill_name, skill)}\n\nUser: {query}"
 
     def render_prompt_block(self) -> str:
         """Render a system-prompt block describing currently available skills."""
@@ -238,7 +248,7 @@ class SkillLoader:
                 "- To install one skill, move the complete directory containing its `SKILL.md`; for a skill group, "
                 "move the complete collection directory, according to the user's requested scope.\n"
             )
-        if not self.skills:
+        if not self._model_invocable_skills():
             return (
                 "\n\n# Skills Catalog Status\n"
                 "- Status: ON\n"
@@ -260,7 +270,7 @@ class SkillLoader:
         )
 
     def get_content(self, name: str) -> str:
-        """Return the full skill body in tool_result."""
+        """Return the full skill body for model invocation."""
         self._load_all()
         skill = self.skills.get(name)
         if not skill:
@@ -268,7 +278,15 @@ class SkillLoader:
                 f"Error: Unknown or disabled skill '{name}'. "
                 f"Available enabled skills: {', '.join(self.skills.keys())}"
             )
+        if is_model_invocation_disabled(skill["meta"]):
+            return (
+                f"Error: Skill '{name}' is user-invocable only and cannot be loaded by the model. "
+                f"Ask the user to run '/{name} <query>' instead."
+            )
+        return self._render_skill_content(name, skill)
 
+    @staticmethod
+    def _render_skill_content(name: str, skill: dict) -> str:
         skill_dir = Path(skill["path"]).parent.absolute().as_posix()
         meta_json = json.dumps(skill["meta"], ensure_ascii=False, indent=2)
         system_note = get_skill_system_note(skill_dir, meta_json)

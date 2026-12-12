@@ -295,6 +295,27 @@ def test_skill_list_uses_existing_directory_priority(tmp_path, monkeypatch, caps
     assert "legacy description" not in output
 
 
+def test_skill_list_marks_user_invocable_only_skills(tmp_path, monkeypatch, capsys):
+    skills_dir = tmp_path / "skills"
+    skill_dir = skills_dir / "manual-only"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: manual-only\ndescription: manual only description\n"
+        "disable-model-invocation: true\n---\nbody\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        "utils.skill_catalog.skill_directories",
+        lambda *, create=True: [skills_dir],
+    )
+    monkeypatch.setattr("utils.paths._WORKDIR", tmp_path)
+
+    assert run_external_cli(["--skills-list"]) == 0
+
+    output = capsys.readouterr().out
+    assert "manual-only · manual only description · 仅手动调用" in output
+
+
 def test_memory_list_reads_active_records_in_updated_order(tmp_path, monkeypatch, capsys):
     makecode_dir = tmp_path / ".makecode"
     memory_file = makecode_dir / "memory" / "memory.db"

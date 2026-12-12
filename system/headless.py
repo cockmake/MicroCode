@@ -22,6 +22,7 @@ from system.agent_runtime import AgentRuntime, TurnResult
 from system.approvals import APPROVALS, PolicyApprovalProvider
 from system.ask_user_backend import ASK_USER
 from system.cli import HeadlessOptions
+from system.live_status import build_live_status
 from system.output_bus import OUTPUT_BUS
 from system.output_sinks import NullSink, StreamJsonWriter, build_init_payload
 from system.stream_cancel import (
@@ -305,6 +306,7 @@ class HeadlessRunner:
                 "configurable_paths": True,
                 "skills_dirs_override": True,
                 "notification_channel": "stream-json-notification-v1",
+                "status_channel": "stream-json-status-v1",
             },
             "session_persisted": not self.options.no_session_persistence,
             "resumed": snapshot is not None,
@@ -346,6 +348,7 @@ class HeadlessRunner:
                     None if self._stream_writer is not None else self._write_result
                 ),
                 ask_channel=self._ask_channel,
+                status_provider=lambda: build_live_status(runtime),
             ).run()
             return self._signal_exit_code or exit_code
         if self.options.prompt is None:

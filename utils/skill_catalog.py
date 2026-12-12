@@ -8,6 +8,17 @@ import frontmatter
 from utils import paths
 
 
+def is_model_invocation_disabled(meta: dict) -> bool:
+    value = meta.get("disable-model-invocation")
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value == 1
+    if isinstance(value, str):
+        return value.strip().lower() in {"true", "yes", "on", "1"}
+    return False
+
+
 def skill_directories(*, create: bool = True) -> list[Path]:
     override = paths.skills_dirs_override()
     if override is not None:

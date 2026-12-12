@@ -21,7 +21,7 @@ class FakeRuntime:
         return TurnResult(text=query, session_id="conv_test", messages=[])
 
 
-def _run_loop(monkeypatch, lines, *, replay=False):
+def _run_loop(monkeypatch, lines, *, replay=False, status_provider=None):
     monkeypatch.setattr(sys, "stdin", StringIO("\n".join(lines) + "\n"))
     stream = StringIO()
     writer = StreamJsonWriter(stream, session_id="conv_test")
@@ -32,6 +32,7 @@ def _run_loop(monkeypatch, lines, *, replay=False):
             runtime,
             writer,
             replay_user_messages=replay,
+            status_provider=status_provider,
         ).run()
     )
 
@@ -131,6 +132,77 @@ def test_parse_line_accepts_notification_control():
             }
         )
     ) == ("notification", notification)
+
+
+def test_parse_line_accepts_status_control():
+    assert StreamJsonInputLoop._parse_line(
+        json.dumps(
+            {
+                "type": "control",
+                "action": "status",
+                "request_id": "req-1",
+            }
+        )
+    ) == ("status", "req-1")
+    assert StreamJsonInputLoop._parse_line(
+        json.dumps({"type": "control", "action": "status"})
+    ) == ("status", None)
+
+
+def test_status_control_returns_json_without_starting_turn(monkeypatch):
+    exit_code, runtime, payloads = _run_loop(
+        monkeypatch,
+        [json.dumps({"type": "control", "action": "status", "request_id": "req-1"})],
+        status_provider=lambda: {"busy": True, "session_turns": 2},
+    )
+
+    assert exit_code == 0
+    assert runtime.queries == []
+    assert payloads == [{
+        "busy": True,
+        "session_turns": 2,
+        "type": "status",
+        "session_id": "conv_test",
+        "request_id": "req-1",
+    }]
+
+
+def test_status_control_is_handled_without_event_loop(monkeypatch):
+    stream = StringIO()
+    input_loop = StreamJsonInputLoop(
+        FakeRuntime(),
+        StreamJsonWriter(stream, session_id="conv_test"),
+        status_provider=lambda: {"busy": False},
+    )
+    monkeypatch.setattr(
+        sys,
+        "stdin",
+        StringIO(
+            json.dumps(
+                {"type": "control", "action": "status", "request_id": "req-2"}
+            )
+            + "\n"
+        ),
+    )
+
+    input_loop._read_stdin()
+
+    payload = json.loads(stream.getvalue())
+    assert payload["type"] == "status"
+    assert payload["request_id"] == "req-2"
+    assert payload["session_id"] == "conv_test"
+
+
+def test_status_control_without_provider_reports_error(monkeypatch):
+    exit_code, runtime, payloads = _run_loop(
+        monkeypatch,
+        [json.dumps({"type": "control", "action": "status"})],
+    )
+
+    assert exit_code == 0
+    assert runtime.queries == []
+    assert payloads[0]["type"] == "error"
+    assert "status" in payloads[0]["error"]
 
 
 def test_parse_line_rejects_notification_without_object():

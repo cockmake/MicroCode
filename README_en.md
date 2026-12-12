@@ -192,6 +192,8 @@ By default, place custom skills in the `skills/` directory under the shared conf
 
 Project-level disabled state is stored in `workdir/.makecode/disabled_skills.json`, which contains only disabled skill names. Matching skills are omitted from orchestrator and sub-agent system prompts and cannot be loaded through `LoadSkill`. Use `/skills-list` to open the interactive panel and search by name or description or filter by enabled state. Panel changes stay in an in-memory draft; the confirmation button shows how many skills will be enabled and disabled, and the list is written once only after explicit confirmation. Canceling discards the draft.
 
+A skill's `SKILL.md` frontmatter also supports `disable-model-invocation: true` for skills that only the user may invoke explicitly. This setting has lower priority than `disabled_skills.json`: if the skill is also present in the disabled list, it is completely invisible and excluded from command completion. Otherwise it is omitted from the orchestrator and sub-agent Skills Catalog and cannot be loaded through `LoadSkill`, but it remains in the `/skills-list` management panel and slash-command completion, and can be triggered directly with `/<skill-name> <query>`. Boolean fields accept `true/false`, `yes/no`, `on/off`, and `1/0` (case-insensitive).
+
 Default behavior: the skills summary injection is enabled by default. When disabled, the UI shows `skills已关闭`, and
 the skills catalog is no longer appended to orchestrator/sub-agent system prompts.
 
@@ -1010,7 +1012,7 @@ Input and output formats are independent:
 | `text` | one user message per stdin line |
 | `json` (alias `stream-json`) | one JSON object per stdin line |
 
-`--output-format` accepts `text`, `json`, and `stream-json`, and any input format may be combined with any output format. `--replay-user-messages` and `--include-partial-messages` require `stream-json` output. JSON input supports `{"type":"control","action":"interrupt"}` and `{"type":"control","action":"notification",...}` for in-turn notification injection (see "Runtime notification injection" below).
+`--output-format` accepts `text`, `json`, and `stream-json`, and any input format may be combined with any output format. `--replay-user-messages` and `--include-partial-messages` require `stream-json` output. JSON input supports `{"type":"control","action":"interrupt"}`, `{"type":"control","action":"notification",...}` for in-turn notification injection (see "Runtime notification injection" below), and `{"type":"control","action":"status","request_id":"..."}` for live status of the running process (see "Runtime status query" below).
 
 Plain-text persistent mode is also available: explicitly passing `--input-format text` without `-p` treats every stdin line as one turn.
 
@@ -1131,6 +1133,41 @@ printf '%s\n' \
 
 Notifications are enqueued through the event loop (`loop.call_soon_threadsafe`) and cannot race the stdin reader thread or `AskUser` `control_response` handling. While `AskUser` is pending, a notification control message is not consumed as an answer.
 
+Runtime status query (`status channel`):
+
+In a persistent session started with `--input-format stream-json --output-format stream-json`, an external client may send at any time:
+
+```json
+{"type":"control","action":"status","request_id":"status_1"}
+```
+
+The running process replies with one stdout line:
+
+```json
+{
+  "type": "status",
+  "request_id": "status_1",
+  "session_id": "conv_...",
+  "mode": "Act",
+  "model": {"model_id":"...","display_name":"api.example.com","reasoning_effort":"medium"},
+  "workdir": "/path/to/project",
+  "session_turns": 3,
+  "message_count": 10,
+  "memory_count": 2,
+  "skills_count": 12,
+  "mcp": {"loaded_servers": 1, "tool_count": 8, "config_servers": ["demo"]},
+  "tokens": {"breakdown": {"system": 1000}, "total": 15234, "threshold": 358400, "usage_percent": 4.3},
+  "busy": true,
+  "title": "..."
+}
+```
+
+- The stdin reader thread handles the query directly; it does not enter the agent event loop. Even while a turn is generating or running a tool, the reply is emitted immediately instead of waiting for the turn to finish.
+- It does not start a new turn, append messages, save the conversation, or emit UI events; the main loop is unaware of the query.
+- Requires `--input-format stream-json` and `--output-format stream-json`; other output formats are unsupported and report an error on stderr.
+- `busy` indicates whether a turn is currently active. `tokens` is estimated from the message snapshot and current tool definitions at query time, so the query performs one token estimation pass.
+- The control message is supported when `system/init.capabilities.status_channel` is `stream-json-status-v1`.
+
 `--allowedTools` / `--disallowedTools` narrow the tool set; both concrete tool names (such as `FileEdit`) and namespace names (such as `File` or `Terminal`) are accepted, and `--disallowedTools` wins.
 
 For Claude Code compatibility the prompt may also be passed positionally: `MakeCode -p --output-format json "question"`, and `-p` may be combined with `--input-format stream-json`. `--permission-mode` additionally accepts `manual` and `dontAsk` (both equivalent to `default`), and tool lists accept comma-separated values.
@@ -1139,7 +1176,7 @@ Output formats:
 
 - `text`: stdout starts with the `system/init` JSON line followed by the final assistant text; diagnostics go to stderr.
 - `json`: one `system/init` line followed by one `result` object per turn with `result`, `session_id`, `usage`, `compactions`, `is_error`, `permission_denials`, and `duration_ms`.
-- `stream-json`: newline-delimited `system/init`, optional `assistant_delta`, `assistant`, `tool_use`, `tool_result`, `compact`, and `result` events.
+- `stream-json`: newline-delimited `system/init`, optional `assistant_delta`, `assistant`, `tool_use`, `tool_result`, `compact`, `status` (status query response), and `result` events.
 
 Before each turn, headless runs the same two-layer context compaction as the TUI and exposes it through `compact` events. The `json` format collects these events in `result.compactions`; `stream-json` also emits them live.
 

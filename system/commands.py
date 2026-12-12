@@ -28,7 +28,8 @@ from system.console_render import (
     render_preview_user_message,
     toggle_sub_agent_console,
 )
-from system.models import get_model_manager
+from system.models import get_current_model_config, get_model_manager
+from system.status_report import build_status_report
 from system.tui_app import (
     TUI_BRIDGE,
     TuiRegion,
@@ -91,7 +92,7 @@ from utils.memory import (
     set_tool_output_compact_tokens,
 )
 from utils.memory_catalog import sort_memory_records
-from utils.plan_mode import toggle_plan_mode
+from utils.plan_mode import is_plan_mode, toggle_plan_mode
 
 
 class CommandAction(Enum):
@@ -473,9 +474,6 @@ class CommandHandler:
         return True
 
     def handle_status(self, history: list) -> None:
-        session_turns = sum(
-            1 for message in history if message.get("role") == "user"
-        )
         try:
             memory_count = get_active_memory_count()
         except Exception:
@@ -484,31 +482,41 @@ class CommandHandler:
             skills_count = len(getattr(self.skill_loader, "skills", []))
         except Exception:
             skills_count = 0
+        mcp_status: dict = {}
         try:
             mcp_status = self.mcp_manager.get_status_info()
-            server_count = len(mcp_status.get("loaded_servers", []))
-            tool_count = int(mcp_status.get("tool_count", 0))
         except Exception:
-            server_count = 0
-            tool_count = 0
+            mcp_status = {}
+        token_usage = None
+        if self.token_usage_provider is not None:
+            try:
+                token_usage = self.token_usage_provider()
+            except Exception:
+                token_usage = None
+        report = build_status_report(
+            history,
+            model=get_current_model_config(),
+            plan_mode=is_plan_mode(),
+            workdir=str(paths.workdir()),
+            memory_count=memory_count,
+            skills_count=skills_count,
+            mcp_status=mcp_status,
+            token_usage=token_usage,
+        )
         lines = [
             "",
             format_runtime_info(),
-            f"📂 工作目录: {paths.workdir()}",
-            f"💬 会话轮数: {session_turns} · 🧠 记忆: {memory_count}"
-            f" · 📚 Skills: {skills_count}"
-            f" · MCP: {server_count}S/{tool_count}T",
+            f"📂 工作目录: {report['workdir']}",
+            f"💬 会话轮数: {report['session_turns']} · 🧠 记忆: {report['memory_count']}"
+            f" · 📚 Skills: {report['skills_count']}"
+            f" · MCP: {report['mcp']['loaded_servers']}S/{report['mcp']['tool_count']}T",
         ]
-        if self.token_usage_provider is not None:
-            try:
-                breakdown, threshold = self.token_usage_provider()
-                total = sum(breakdown.values())
-                ratio = total / threshold * 100 if threshold else 0
-                lines.append(
-                    f"📈 Token: {total:,} / {threshold:,} ({ratio:.1f}%)"
-                )
-            except Exception:
-                pass
+        tokens = report.get("tokens")
+        if tokens is not None:
+            lines.append(
+                f"📈 Token: {tokens['total']:,} / {tokens['threshold']:,} "
+                f"({tokens['usage_percent']:.1f}%)"
+            )
         self.console.print("\n".join(lines))
 
     def handle_tokens(self) -> None:

@@ -114,7 +114,7 @@ async def test_enabled_skill_slash_command_expands_content_and_builtin_commands_
     }
     skill_loader.expand_slash_command.side_effect = lambda query, reserved: (
         "<skill name=\"demo-skill\">\nloaded demo\n</skill>\n\n"
-        f"User: {query}"
+        f"User: {query.removeprefix('/demo-skill').strip()}"
         if query.startswith("/demo-skill")
         else None
     )
@@ -134,7 +134,7 @@ async def test_enabled_skill_slash_command_expands_content_and_builtin_commands_
     assert result.action == CommandAction.RUN_AGENT
     assert result.payload == (
         "<skill name=\"demo-skill\">\nloaded demo\n</skill>\n\n"
-        "User: /demo-skill 处理这个请求"
+        "User: 处理这个请求"
     )
     assert result.original_query == "/demo-skill 处理这个请求"
 
@@ -897,7 +897,7 @@ def test_skill_command_history_preview_replay_and_copy_show_only_original_query(
         "role": "user",
         "content": (
             '<skill name="demo-skill">\nloaded demo\n</skill>\n\n'
-            "User: /demo-skill 处理这个请求"
+            "User: 处理这个请求"
         ),
         "message_metadata": {
             "display_content": "/demo-skill 处理这个请求",

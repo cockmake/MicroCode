@@ -429,7 +429,7 @@ def test_inject_preserves_existing_display_content(tmp_path):
         {"role": "system", "content": "system"},
         {
             "role": "user",
-            "content": "<skill name=\"demo\">\nloaded\n</skill>\nUser: /demo 处理这个请求",
+            "content": "<skill name=\"demo\">\nloaded\n</skill>\nUser: 处理这个请求",
             "message_metadata": {
                 "display_content": "/demo 处理这个请求",
                 "skill_command": True,

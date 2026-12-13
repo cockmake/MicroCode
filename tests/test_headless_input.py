@@ -131,8 +131,8 @@ def test_stream_input_allows_empty_content_with_load_skill(monkeypatch):
     assert payloads[0]["type"] == "result"
 
 
-def test_stream_input_reports_skill_error_and_continues(monkeypatch):
-    class SkillErrorRuntime(FakeRuntime):
+def test_stream_input_falls_back_when_skill_cannot_load(monkeypatch):
+    class MissingSkillRuntime(FakeRuntime):
         async def run_turn(self, query, *, skill_name=None):
             self.queries.append(query)
             self.skill_names.append(skill_name)
@@ -158,15 +158,17 @@ def test_stream_input_reports_skill_error_and_continues(monkeypatch):
     stream = StringIO()
     exit_code = asyncio.run(
         StreamJsonInputLoop(
-            SkillErrorRuntime(),
+            MissingSkillRuntime(),
             StreamJsonWriter(stream, session_id="conv_test"),
         ).run()
     )
 
     payloads = [json.loads(line) for line in stream.getvalue().splitlines()]
     assert exit_code == 0
-    assert [payload["type"] for payload in payloads] == ["error", "result"]
-    assert "missing" in payloads[0]["error"]
+    assert [payload["type"] for payload in payloads] == ["result", "result"]
+    assert payloads[0]["result"] == (
+        "The skill 'missing' was not loaded successfully.\n\nhi"
+    )
     assert payloads[1]["result"] == "ok"
 
 

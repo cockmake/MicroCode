@@ -71,10 +71,16 @@ class StreamJsonInputLoop:
                 if skill_name is None:
                     result = await self.runtime.run_turn(query)
                 else:
-                    result = await self.runtime.run_turn(query, skill_name=skill_name)
-            except SkillInvocationError as exc:
-                self._emit_error(str(exc))
-                continue
+                    try:
+                        result = await self.runtime.run_turn(
+                            query,
+                            skill_name=skill_name,
+                        )
+                    except SkillInvocationError:
+                        result = await self.runtime.run_turn(
+                            f"The skill '{skill_name}' was not loaded successfully."
+                            f"\n\n{query}"
+                        )
             finally:
                 stop_cancel_listener()
             turn_exit_code = self._emit_result(result)

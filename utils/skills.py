@@ -195,7 +195,7 @@ class SkillLoader:
         query: str,
         reserved_commands: set[str] | None = None,
     ) -> str | None:
-        """Expand an enabled Skill slash command while preserving the user's query."""
+        """Expand an enabled Skill slash command and keep only its argument text."""
         skill_commands = self.get_slash_commands(reserved_commands)
         command = next(
             (
@@ -210,7 +210,11 @@ class SkillLoader:
             return None
         skill_name = command.removeprefix("/")
         skill = self.skills[skill_name]
-        return f"{self._render_skill_content(skill_name, skill)}\n\nUser: {query}"
+        rendered = self._render_skill_content(skill_name, skill)
+        argument = query[len(command):].strip()
+        if not argument:
+            return rendered
+        return f"{rendered}\n\nUser: {argument}"
 
     def render_user_invocation(self, name: str) -> str:
         """Render an enabled Skill for an explicit user or upstream invocation."""

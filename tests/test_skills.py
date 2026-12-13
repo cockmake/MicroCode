@@ -231,11 +231,15 @@ class SkillLoaderTests(unittest.TestCase):
             self.assertIsNotNone(expanded)
             self.assertTrue(expanded.startswith("<skill name=\"demo-skill\">"))
             self.assertIn("demo description", expanded)
-            self.assertTrue(expanded.endswith("</skill>\n\nUser: /demo-skill 处理这个请求"))
+            self.assertTrue(expanded.endswith("</skill>\n\nUser: 处理这个请求"))
             self.assertEqual(
                 loader.expand_slash_command("/demo-skill\n处理这个请求"),
-                expanded.replace("/demo-skill 处理", "/demo-skill\n处理"),
+                expanded,
             )
+            bare = loader.expand_slash_command("/demo-skill")
+            self.assertIsNotNone(bare)
+            self.assertTrue(bare.endswith("</skill>"))
+            self.assertNotIn("\n\nUser:", bare)
             self.assertIsNone(loader.expand_slash_command("/demo-skill-other 处理这个请求"))
 
     def test_reenabling_skill_removes_it_from_disabled_list(self):
@@ -292,7 +296,7 @@ class SkillLoaderTests(unittest.TestCase):
             expanded = loader.expand_slash_command("/manual-only 执行任务")
             self.assertIsNotNone(expanded)
             self.assertIn("manual-only body", expanded)
-            self.assertTrue(expanded.endswith("User: /manual-only 执行任务"))
+            self.assertTrue(expanded.endswith("User: 执行任务"))
 
     def test_render_user_invocation_allows_manual_only_skills(self):
         with tempfile.TemporaryDirectory() as temp_dir:

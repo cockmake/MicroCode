@@ -1024,7 +1024,7 @@ printf '%s\n' \
   | python3.13 main.py --input-format stream-json --output-format stream-json
 ```
 
-- `load_skill` must be the exact name of an enabled skill. An unknown or disabled skill produces an `error` event (on stdout with `--output-format stream-json`, otherwise on stderr) and does not start the turn.
+- `load_skill` should be the exact name of an enabled skill. An unknown or disabled skill no longer produces an `error` event or blocks the turn. The system prepends `The skill '<name>' was not loaded successfully.` to the user content and continues. A `load_skill` value that is not a non-empty string is still treated as an input error.
 - Skills with `disable-model-invocation: true` can be loaded through this field because it represents an explicit user/upstream invocation; the model still cannot load them through `LoadSkill`.
 - `content` may be empty; the effective user request becomes `/{skill_name}`.
 - The field takes precedence over any `/skill-name` text in `content`, and is not blocked by reserved built-in command names.

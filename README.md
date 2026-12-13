@@ -997,7 +997,7 @@ printf '%s\n' \
   | python3.13 main.py --input-format stream-json --output-format stream-json
 ```
 
-- `load_skill` 必须是已启用 Skill 的精确名称；未知或已禁用的 Skill 会输出 `error` 事件（`--output-format stream-json` 时写入 stdout，其他输出格式写入 stderr），不启动本轮。
+- `load_skill` 应为已启用 Skill 的精确名称；未知或已禁用的 Skill 不再输出 `error` 事件，也不会中止本轮。系统会在用户内容前拼接 `The skill '<name>' was not loaded successfully.` 后继续执行；`load_skill` 不是非空字符串时仍按输入错误处理。
 - `disable-model-invocation: true` 的 Skill 可以通过该字段加载，因为这是用户或上游的主动调用；模型仍不能通过 `LoadSkill` 加载它。
 - `content` 可以为空；为空时使用 `/{skill_name}` 作为用户请求。
 - 该字段优先于 `content` 中的 `/skill-name` 文本；显式字段也不受内置命令名保留限制。

@@ -877,7 +877,12 @@ class AgentRuntime:
                 recall_query = query
                 self.messages.append({"role": "user", "content": query})
             else:
-                rendered = SKILL_LOADER.render_user_invocation(skill_name)
+                try:
+                    rendered = SKILL_LOADER.render_user_invocation(skill_name)
+                except SkillInvocationError:
+                    rendered = (
+                        f"The skill '{skill_name}' was not loaded successfully."
+                    )
                 recall_query = query.strip() or f"/{skill_name}"
                 self.messages.append(
                     {

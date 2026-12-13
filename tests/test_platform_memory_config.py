@@ -5569,7 +5569,7 @@ async def test_skill_command_passes_original_recall_query_and_loaded_content():
         action=CommandAction.RUN_AGENT,
         payload=(
             "<skill name=\"demo-skill\">\nloaded demo\n</skill>\n\n"
-            "User: /demo-skill 处理这个请求"
+            "User: 处理这个请求"
         ),
         original_query="/demo-skill 处理这个请求",
     ))
@@ -5596,7 +5596,7 @@ async def test_skill_command_passes_original_recall_query_and_loaded_content():
         "skill_command": True,
     }
     assert message["content"].startswith("<skill name=\"demo-skill\">\nloaded demo\n</skill>")
-    assert message["content"].endswith("User: /demo-skill 处理这个请求")
+    assert message["content"].endswith("User: 处理这个请求")
     assert main_module._collect_user_message_content(history) == "/demo-skill 处理这个请求"
 
 

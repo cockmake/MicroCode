@@ -159,7 +159,7 @@ def test_run_turn_loads_explicit_skill(
     assert result.text == "ok"
 
 
-def test_run_turn_propagates_skill_invocation_error(tmp_path, monkeypatch):
+def test_run_turn_falls_back_when_skill_cannot_load(tmp_path, monkeypatch):
     def fail(name):
         raise SkillInvocationError(f"Unknown or disabled skill '{name}'")
 
@@ -171,13 +171,27 @@ def test_run_turn_propagates_skill_invocation_error(tmp_path, monkeypatch):
     runtime = AgentRuntime(
         store=ConversationStore(tmp_path / "conversations"),
         registry=ToolRegistry(include_ask_user=False),
-        llm_client_factory=lambda **kwargs: _fake_client([_done("unused")]),
+        llm_client_factory=lambda **kwargs: _fake_client([_done("ok")]),
     )
 
-    with pytest.raises(SkillInvocationError):
-        asyncio.run(runtime.run_turn("hi", skill_name="missing"))
+    result = asyncio.run(runtime.run_turn("hi", skill_name="missing"))
 
-    assert runtime.messages == []
+    assert result.is_error is False
+    assert result.text == "ok"
+    users = [message for message in result.messages if message.get("role") == "user"]
+    assert users == [
+        {
+            "role": "user",
+            "content": (
+                "The skill 'missing' was not loaded successfully.\n\nUser: hi"
+            ),
+            "message_metadata": {
+                "display_content": "hi",
+                "skill_command": True,
+                "skill_name": "missing",
+            },
+        }
+    ]
     assert runtime.is_turn_active() is False
 
 

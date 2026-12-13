@@ -60,7 +60,7 @@ ORCHESTRATOR_AGENT_ID = "Orchestrator"
 def print_formatted_text(value):
     post_tui(TuiRegion.STATUS, str(value))
 
-DEFAULT_CONTEXT_LENGTH = 350  # 单位: k (千 tokens)
+DEFAULT_CONTEXT_LENGTH = 400  # 单位: k (千 tokens)
 DEFAULT_MEMORY_SIZE = 45
 DEFAULT_MEMORY_RECALL_WINDOW_SIZE = MEMORY_RECALL_WINDOW_SIZE
 DEFAULT_MEMORY_PRE_RECALL = False

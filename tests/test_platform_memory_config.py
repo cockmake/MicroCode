@@ -516,8 +516,8 @@ def test_memory_config_reads_latest_disk_values_and_preserves_existing_fields(tm
 
     assert memory.get_memory_recall_window_size() == 3
     assert memory.get_memory_pre_recall() is False
-    assert memory.get_context_length() == 350
-    assert memory.get_context_token_limit() == 350 * 1024
+    assert memory.get_context_length() == 400
+    assert memory.get_context_token_limit() == 400 * 1024
     assert memory.get_compaction_thresholds() == (75, 90)
     assert memory.get_tool_output_compact_tokens() == 1500
     assert memory.get_partial_compact_percentages() == (70, 99)

@@ -205,7 +205,7 @@ Team 模块支持：
 - **证据数据边界**：`reason`、`summary`、当前记忆和对话转录只作为记忆决策证据处理；即使转录中包含嵌入指令，也不会被当作需要执行的指令。
 - **筛选原则**：仅保存对未来会话有复用价值的稳定信息，例如用户偏好、项目约定、工作流规则、常见陷阱和已确认的发布规范；不保存一次性任务进度、临时实现细节或可直接从仓库重新读取的事实。
 - **决策消息生成**：当摘要为空时，记忆决策消息会省略 Summary 段落，而不是渲染空的 Summary 区块。
-- **全局上下文长度**：`memory_config.json` 中的 `context_length` 统一控制所有模型的上下文阈值，单位为千 tokens，默认 `350`；运行时每次使用前都会重新读取配置文件，超过阈值后自动压缩上下文。
+- **全局上下文长度**：`memory_config.json` 中的 `context_length` 统一控制所有模型的上下文阈值，单位为千 tokens，默认 `400`；运行时每次使用前都会重新读取配置文件，超过阈值后自动压缩上下文。
 - **容量与淘汰策略**：长期记忆容量可配置；超出上限时，系统会按时间顺序淘汰较旧的 active 记忆。
 - **存储位置**：长期记忆保存于当前工作区 SQLite 数据库 `.makecode/memory/memory.db`；记忆及全局上下文配置保存于共享配置目录的 `memory_config.json`（与 `model_config.json`、`mcp_config.json` 同级，所有工作区共用）。数据库内含记录表 `memories` 和 FTS5 索引表 `memories_fts`（按 `insight`/`reuse_condition` 预分词建立的常驻全文索引），记忆的增删改查与召回检索均直接操作该文件，不再使用 JSONL。不读取旧工作区 `.makecode/memory/memory_config.json`。
 - **渲染顺序**：长期记忆渲染与 `/memory-panel` 面板均按 `updated_at` 升序排列（缺失时回退 `created_at`），只影响展示层，不改变数据库存储顺序和增删改查逻辑。

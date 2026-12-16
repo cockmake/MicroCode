@@ -57,6 +57,38 @@ def test_file_read_merges_adjacent_regions_without_a_marker(monkeypatch, tmp_pat
     assert result.splitlines()[1:] == ["1:a", "2:b", "3:c", "4:d"]
 
 
+def test_file_read_defaults_to_first_300_lines_when_regions_omitted(monkeypatch, tmp_path):
+    _workspace(monkeypatch, tmp_path)
+    (tmp_path / "sample.txt").write_text(
+        "\n".join(f"line_{index}" for index in range(1, 351)) + "\n",
+        encoding="utf-8",
+    )
+
+    result = common.file_read("sample.txt")
+    lines = result.splitlines()
+
+    assert lines[0].endswith("Total lines: 350")
+    assert lines[1:] == [f"{index}:line_{index}" for index in range(1, 301)]
+    assert common.file_read("sample.txt", None) == result
+    tail = common.file_read("sample.txt", [{"start": 301, "end": 302}])
+    assert tail.splitlines()[1:] == ["301:line_301", "302:line_302"]
+
+
+def test_file_read_rejects_empty_or_incomplete_explicit_regions(monkeypatch, tmp_path):
+    _workspace(monkeypatch, tmp_path)
+    for regions in ([], [{"start": 1}], [{"end": 10}], [{"start": 1, "end": 2, "extra": 3}]):
+        assert common.file_read("sample.txt", regions).startswith("Error: Invalid arguments provided to FileRead.")
+
+
+def test_file_read_omitting_regions_reads_short_file_in_full(monkeypatch, tmp_path):
+    _workspace(monkeypatch, tmp_path)
+    (tmp_path / "sample.txt").write_text("a\nb\n", encoding="utf-8")
+
+    result = common.file_read("sample.txt")
+
+    assert result.splitlines() == ["File: sample.txt, Total lines: 2", "1:a", "2:b"]
+
+
 def test_file_read_output_survives_a_file_edit_round_trip(monkeypatch, tmp_path):
     """A block copied out of FileRead output, minus the prefix, must match exactly."""
     _workspace(monkeypatch, tmp_path)

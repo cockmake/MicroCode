@@ -50,6 +50,7 @@ from system.tui_types import (
     LAYOUT_RIGHT_KEYS,
     normalize_layout_ratios,
 )
+from tools.extra_tools import DEFAULT_UNDERSTAND_IMAGE_ENABLED
 from utils import paths
 from utils.directory_picker import DirectoryPickerUnavailableError, choose_directory
 from utils.text_sanitize import sanitize_control_characters
@@ -5117,9 +5118,10 @@ class ExtraToolsModal(ClosableModalScreen[dict[str, Any] | str]):
     def __init__(self, values: dict[str, Any]) -> None:
         super().__init__()
         self._values = dict(values)
+        self._values["enabled"] = bool(values.get("enabled", DEFAULT_UNDERSTAND_IMAGE_ENABLED))
 
     def compose(self) -> ComposeResult:
-        enabled = bool(self._values.get("enabled", False))
+        enabled = self._values["enabled"]
         with VerticalScroll(id="extra-tools-dialog"):
             yield ModalHeader(
                 "额外工具\n折叠项显示名称和开关；展开后配置处理模型。变更立即生效。",
@@ -5156,7 +5158,7 @@ class ExtraToolsModal(ClosableModalScreen[dict[str, Any] | str]):
 
     def _collect_values(self) -> dict[str, Any]:
         return {
-            "enabled": bool(self._values.get("enabled", False)),
+            "enabled": self._values["enabled"],
             "model_key": self._values.get("model_key"),
             "model_display": self._values.get("model_display", "同主模型"),
         }
@@ -5167,7 +5169,7 @@ class ExtraToolsModal(ClosableModalScreen[dict[str, Any] | str]):
         self.dismiss(values)
 
     def _refresh_enabled_ui(self) -> None:
-        enabled = bool(self._values.get("enabled", False))
+        enabled = self._values["enabled"]
         self.query_one("#extra-tools-understand-image", Collapsible).title = (
             f"UnderstandImage · {'已启用' if enabled else '已关闭'}"
         )
@@ -5179,7 +5181,7 @@ class ExtraToolsModal(ClosableModalScreen[dict[str, Any] | str]):
         from system.tui_app import refresh_status
         from tools.extra_tools import set_understand_image_enabled
 
-        enabled = not bool(self._values.get("enabled", False))
+        enabled = not self._values["enabled"]
         if not set_understand_image_enabled(enabled):
             return
         self._values["enabled"] = enabled

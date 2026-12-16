@@ -734,7 +734,7 @@ def test_responses_tool_strict_preserves_source_without_mutation(strict, shape, 
     assert tools == original
 
 
-def test_responses_preserves_strict_for_all_builtin_tools():
+def test_responses_preserves_builtin_strict_settings_and_only_file_read_allows_omissions():
     import main as main_module
     from tools.todo import TODO_TOOLS
     from utils import memory
@@ -747,10 +747,12 @@ def test_responses_preserves_strict_for_all_builtin_tools():
 
     definitions = [candidate for tool in tools
                    for candidate in (tool["tools"] if tool.get("type") == "namespace" else [tool])]
-    assert all(tool["function"]["strict"] is True for tool in definitions)
+    for tool in definitions:
+        function = tool["function"]
+        assert function["strict"] is (function["name"] != "FileRead")
     formatted = format_openai_responses_tools(tools)
     assert len(formatted) == len(definitions)
-    assert all(tool["strict"] is True for tool in formatted)
+    assert all(tool["strict"] is (tool["name"] != "FileRead") for tool in formatted)
     assert all(tool["parameters"]["additionalProperties"] is False for tool in formatted)
 
 
@@ -2647,7 +2649,7 @@ async def auxiliary_gateway(request, monkeypatch, isolated_responses_runtime, tm
         if model.message_format == "openai_responses":
             TypeAdapter(list[ResponseInputItemParam]).validate_python(body["input"])
             assert body["store"] is False
-            assert all(tool["strict"] is True for tool in body.get("tools", []))
+            assert all(tool["strict"] is (tool["name"] != "FileRead") for tool in body.get("tools", []))
         items = body.get("input", body.get("messages", []))
         for item in items:
             if item.get("type") == "function_call_output":
@@ -2853,6 +2855,36 @@ async def test_auxiliary_request_failures_close_clients_without_committing_histo
     assert not gateway.replies
     assert all(client.is_closed() for client in gateway.clients)
     handler.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_file_read_accepts_path_alone_on_the_wire(auxiliary_gateway, tmp_path, monkeypatch):
+    from utils import llm_client, paths, teams
+
+    monkeypatch.setattr(paths, "_WORKDIR", tmp_path)
+    (tmp_path / "sample.txt").write_text("line\n" * 301, encoding="utf-8")
+    gateway = auxiliary_gateway
+    gateway.replies.extend([
+        {"calls": [{"id": "call_aux", "name": "FileRead", "arguments": {"path": str(tmp_path / "sample.txt")}}]},
+        {"text": "read done"}, {"text": "COMPLETION_STATUS: completed"},
+    ])
+    client = llm_client.create_current_async_llm_client()
+    try:
+        manager = teams.TeammateManager(tmp_path / "team")
+        await manager._sub_agent_loop("1", "tester", "read sample.txt", tmp_path / "trace.jsonl", client)
+    finally:
+        await llm_client.close_async_llm_client(client)
+
+    tools = [item.get("function", item) for item in gateway.requests[0]["tools"]]
+    read = next(tool for tool in tools if tool["name"] == "FileRead")
+    schema = read.get("parameters") or read["input_schema"]
+    assert schema["required"] == ["path"]
+    assert read.get("strict", False) is False
+    assert schema["additionalProperties"] is False
+    assert "first 300 lines" in read["description"]
+    assert "first 300 lines" in schema["properties"]["regions"]["description"]
+    result = json.dumps(gateway.requests[1])
+    assert "300:line" in result and "301:line" not in result
 
 
 @pytest.mark.anyio

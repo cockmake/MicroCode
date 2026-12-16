@@ -7005,16 +7005,15 @@ async def test_agent_loop_keeps_mcp_arguments_outside_builtin_pydantic_registry(
 async def test_agent_loop_returns_builtin_validation_error_without_calling_handler():
     messages = [
         {"role": "system", "content": "system"},
-        {"role": "user", "content": "search"},
+        {"role": "user", "content": "read example.py"},
     ]
     invalid_call = {
         "id": "call_invalid",
-        "name": "ContentSearch",
+        "name": "FileRead",
         "arguments": json.dumps({
-            "content_regex": "TODO",
-            "root_dir": ".",
+            "path": "example.py",
             "filename": "*.py",
-            "context_size": 1,
+            "regions": [{"start": 1, "end": 1}],
         }),
     }
     responses = [
@@ -7067,7 +7066,7 @@ async def test_agent_loop_returns_builtin_validation_error_without_calling_handl
              patch.object(main_module, "_generate_title_if_missing", new_callable=AsyncMock, return_value=False), \
             patch.object(main_module, "post_tui"), \
             patch.object(main_module, "is_plan_mode", return_value=False), \
-            patch.object(main_module, "BASE_SUPER_TOOLS_HANDLERS", {"ContentSearch": handler}):
+            patch.object(main_module, "BASE_SUPER_TOOLS_HANDLERS", {"FileRead": handler}):
         committed = await main_module.agent_loop(messages, llm_client=FakeClient())
 
     assert committed is True
@@ -7075,7 +7074,7 @@ async def test_agent_loop_returns_builtin_validation_error_without_calling_handl
     tool_result = next(item for item in messages if item.get("role") == "tool")
     assert tool_result["is_error"] is True
     assert "filename" in tool_result["content"]
-    assert "path_regex" in tool_result["content"]
+    assert "regions" in tool_result["content"]
     assert "Input value: '*.py'" in tool_result["content"]
 
 

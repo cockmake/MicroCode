@@ -173,9 +173,9 @@ def _tool_priority_section() -> str:
     return """# Tool Usage Priority
 
 Use dedicated file-operation tools instead of shell commands for file reads, creates, edits, and patches:
- - To READ files: use FileRead (not cat, head, tail, type)
- - To MODIFY existing files: prefer FilePatch as the default, including changes to a single file. Use it for complete unified-diff patches, multi-file changes, and Add/Delete operations.
-   Use FileEdit only as a fallback for a localized search-and-replace in one existing file when FilePatch is not a good fit or cannot reliably express the edit. Do not choose FileEdit merely because only one file is involved.
+ - To READ files: use FileRead (not cat, head, tail, type). Omit `regions` to read the first 300 lines by default.
+ - To MODIFY existing files: use FilePatch first, even for a single file. Use it for unified diffs, multi-file changes, and Add/Delete operations.
+   Use FileEdit only after FilePatch repeatedly fails or produces an unsatisfactory result.
    If FilePatch returns `completed partially`, successful files are already committed; correct and retry only the entries listed under `Detected failures`.
    If FilePatch or FileEdit fails because the selected context is ambiguous, matches multiple locations, or no longer matches, recover as follows. Re-run FileRead with a wider contiguous range that includes the enclosing function or class and distinctive surrounding lines, then retry with more unchanged context in the FilePatch hunk or FileEdit search_content. Never copy FileRead's `<line number>:` prefixes into edits.
    For repeated code, all hunks in one `*** Update File` section are matched together in the order supplied. FilePatch applies the section only when exactly one non-overlapping forward match sequence exists; later hunks may disambiguate earlier repeated text, but multiple valid full sequences are rejected. Matching tries exact lines first, then ignores trailing whitespace, then ignores leading and trailing whitespace; Unicode punctuation is not normalized. An unnumbered `@@` hunk searches forward from the current hunk position. A coordinate hunk such as `@@ -1063,2 +1063,2 @@` starts searching from that original-file line and may select a later matching occurrence, but never one before the current hunk position. The hunk's old-side lines must match exactly at the selected location. If FilePatch reports an ambiguous or missing hunk sequence, first re-run FileRead and regenerate the complete patch for the failed entries from the current content, then retry those corrected entries with FilePatch.
@@ -435,7 +435,7 @@ FEEDBACK MECHANISM (Auto-Triggered):
  - Your feedback will be included in the auto-generated report that the Orchestrator receives.
 
 FILE OPERATIONS PRIORITY:
-1. ALWAYS prefer File tools (FileRead/FileCreate/FileEdit/FilePatch) for file operations
+1. ALWAYS prefer File tools (FileRead/FileCreate/FilePatch/FileEdit) for file operations
 2. Use RunTerminalCommand for: builds, tests, git, package management, system info, and searches
 3. NEVER use terminal for simple file reads/writes/edits
 

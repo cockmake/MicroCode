@@ -749,9 +749,12 @@ def manage_memory_config(
 
 def manage_extra_tools(renderer: Any, values: dict[str, Any]) -> str | dict[str, Any]:
     from system.models import get_model_manager
-    from tools.extra_tools import set_understand_image_config
+    from tools.extra_tools import (
+        DEFAULT_UNDERSTAND_IMAGE_ENABLED,
+        set_understand_image_config,
+    )
 
-    enabled = bool(values.get("enabled", False))
+    enabled = bool(values.get("enabled", DEFAULT_UNDERSTAND_IMAGE_ENABLED))
     model_key = values.get("model_key")
     model_display = values.get("model_display", "同主模型")
     model_manager = get_model_manager()

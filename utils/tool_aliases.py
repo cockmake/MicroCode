@@ -8,8 +8,6 @@ TOOL_NAME_ALIASES = {
     "Edit": "FileEdit",
     "MultiEdit": "FileEdit",
     "Bash": "RunTerminalCommand",
-    "Glob": "FileSearch",
-    "Grep": "ContentSearch",
     "Skill": "LoadSkill",
     "Task": "DelegateTasks",
 }

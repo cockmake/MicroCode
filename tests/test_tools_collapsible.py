@@ -42,18 +42,18 @@ async def test_tool_round_creates_one_collapsible_per_tool_with_call_and_result_
             TuiEvent(
                 TuiRegion.CONTENT,
                 None,
-                collapsible_title="🛠️ Tool: ContentSearch",
+                collapsible_title="🛠️ Tool: FilePatch",
                 collapsible_open=True,
                 collapsible_kind="tools",
             )
         )
-        app.handle_tui_event(TuiEvent(TuiRegion.CONTENT, "工具: ContentSearch\n\nArguments\n─────────\n{}"))
-        app.handle_tui_event(TuiEvent(TuiRegion.CONTENT, "Result\n─────────\n搜索成功"))
+        app.handle_tui_event(TuiEvent(TuiRegion.CONTENT, "工具: FilePatch\n\nArguments\n─────────\n{}"))
+        app.handle_tui_event(TuiEvent(TuiRegion.CONTENT, "Result\n─────────\n补丁应用成功"))
         app.handle_tui_event(
             TuiEvent(
                 TuiRegion.CONTENT,
                 None,
-                collapsible_title="🛠️ Tool: ContentSearch",
+                collapsible_title="🛠️ Tool: FilePatch",
                 collapsible_close=True,
                 collapsible_kind="tools",
             )
@@ -65,7 +65,7 @@ async def test_tool_round_creates_one_collapsible_per_tool_with_call_and_result_
         first_collapsible = container.children[0]
         second_collapsible = container.children[1]
         assert first_collapsible.title == "🛠️ Tool: FileRead"
-        assert second_collapsible.title == "🛠️ Tool: ContentSearch"
+        assert second_collapsible.title == "🛠️ Tool: FilePatch"
         assert first_collapsible.collapsed is True
         assert second_collapsible.collapsed is True
         first_contents = first_collapsible.query_one(Collapsible.Contents)
@@ -74,8 +74,8 @@ async def test_tool_round_creates_one_collapsible_per_tool_with_call_and_result_
         assert len(second_contents.children) == 2
         assert "Arguments" in str(first_contents.children[0].content)
         assert "读取成功" in str(first_contents.children[1].content)
-        assert "ContentSearch" in str(second_contents.children[0].content)
-        assert "搜索成功" in str(second_contents.children[1].content)
+        assert "FilePatch" in str(second_contents.children[0].content)
+        assert "补丁应用成功" in str(second_contents.children[1].content)
 
 
 @pytest.mark.anyio
@@ -189,10 +189,10 @@ def test_history_replay_renders_main_agent_tools_round(monkeypatch):
                     },
                 },
                 {
-                    "id": "call_search",
+                    "id": "call_patch",
                     "function": {
-                        "name": "ContentSearch",
-                        "arguments": '{"content_regex":"TODO"}',
+                        "name": "FilePatch",
+                        "arguments": '{"patch":"*** Add File: a.txt\\n+hello"}',
                     },
                 },
             ],
@@ -205,9 +205,9 @@ def test_history_replay_renders_main_agent_tools_round(monkeypatch):
         },
         {
             "role": "tool",
-            "tool_call_id": "call_search",
-            "name": "ContentSearch",
-            "content": "搜索成功",
+            "tool_call_id": "call_patch",
+            "name": "FilePatch",
+            "content": "补丁应用成功",
         },
     ])
 
@@ -220,11 +220,11 @@ def test_history_replay_renders_main_agent_tools_round(monkeypatch):
     assert tool_posts[3][2]["collapsible_close"] is True
     assert tool_posts[3][2]["collapsible_title"] == "🛠️ Tool: FileRead"
     assert tool_posts[4][2]["collapsible_open"] is True
-    assert tool_posts[4][2]["collapsible_title"] == "🛠️ Tool: ContentSearch"
+    assert tool_posts[4][2]["collapsible_title"] == "🛠️ Tool: FilePatch"
     assert "Arguments" in str(tool_posts[5][1])
-    assert "搜索成功" in str(tool_posts[6][1])
+    assert "补丁应用成功" in str(tool_posts[6][1])
     assert tool_posts[7][2]["collapsible_close"] is True
-    assert tool_posts[7][2]["collapsible_title"] == "🛠️ Tool: ContentSearch"
+    assert tool_posts[7][2]["collapsible_title"] == "🛠️ Tool: FilePatch"
 
 
 @pytest.mark.anyio
@@ -241,8 +241,8 @@ async def test_main_agent_live_tool_round_posts_call_and_result_blocks():
         "arguments": "{}",
     }
     second_tool_call = {
-        "id": "call_search",
-        "name": "ContentSearch",
+        "id": "call_patch",
+        "name": "FilePatch",
         "arguments": "{}",
     }
     responses = [
@@ -311,8 +311,8 @@ async def test_main_agent_live_tool_round_posts_call_and_result_blocks():
     assert content_posts[3].kwargs["collapsible_close"] is True
     assert content_posts[3].kwargs["collapsible_title"] == "🛠️ Tool: FileRead"
     assert content_posts[4].kwargs["collapsible_open"] is True
-    assert content_posts[4].kwargs["collapsible_title"] == "🛠️ Tool: ContentSearch"
-    assert "ContentSearch" in str(content_posts[5].args[1])
-    assert "Invalid arguments for ContentSearch" in str(content_posts[6].args[1])
+    assert content_posts[4].kwargs["collapsible_title"] == "🛠️ Tool: FilePatch"
+    assert "FilePatch" in str(content_posts[5].args[1])
+    assert "Invalid arguments for FilePatch" in str(content_posts[6].args[1])
     assert content_posts[7].kwargs["collapsible_close"] is True
-    assert content_posts[7].kwargs["collapsible_title"] == "🛠️ Tool: ContentSearch"
+    assert content_posts[7].kwargs["collapsible_title"] == "🛠️ Tool: FilePatch"

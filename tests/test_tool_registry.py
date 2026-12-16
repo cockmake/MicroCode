@@ -47,11 +47,19 @@ def test_namespace_filter_expands_to_all_contained_tools():
     )
 
     names = _names(_definitions(registry))
-    assert {"FileRead", "FileCreate", "FileEdit", "FilePatch"} <= names
-    assert {"ContentSearch", "FileSearch"} <= names
-    assert "RunTerminalCommand" not in names
-    assert "DelegateTasks" not in names
-    assert "FileCreate" in registry.handlers()
+    assert names == {"FileRead", "FileCreate", "FilePatch", "FileEdit"}
+    assert set(registry.handlers()) == set(registry.tool_models()) == names
+
+
+def test_removed_search_tools_and_aliases_are_not_builtin_selectors():
+    from system.approvals import TOOL_SELECTOR_MEMBERS
+    from utils.tool_aliases import resolve_tool_name
+
+    removed = {"ContentSearch", "FileSearch", "Grep", "Glob"}
+    registry = ToolRegistry(allowed_tools=removed)
+    assert set(registry.unmatched_allowed_selectors([])) == removed
+    assert not removed.intersection(TOOL_SELECTOR_MEMBERS["File"])
+    assert all(resolve_tool_name(name) == name for name in removed)
 
 
 def test_disallowed_namespace_removes_all_contained_tools():

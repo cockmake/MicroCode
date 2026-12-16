@@ -396,7 +396,7 @@ def format_openai_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "parameters": _inline_schema_refs(params),
             }
             if "function" in source_tool:
-                function["strict"] = True
+                function["strict"] = source_tool["function"].get("strict", True)
             result.append({"type": "function", "function": function})
     return sorted(result, key=lambda item: item["function"]["name"] or "")
 

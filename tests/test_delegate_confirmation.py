@@ -319,12 +319,11 @@ async def test_sub_agent_returns_builtin_validation_error_without_calling_handle
     trace_log = tmp_path / "trace.jsonl"
     invalid_call = {
         "id": "call_invalid",
-        "name": "ContentSearch",
+        "name": "FileRead",
         "arguments": json.dumps({
-            "content_regex": "TODO",
-            "root_dir": ".",
+            "path": "example.py",
             "filename": "*.py",
-            "context_size": 1,
+            "regions": [{"start": 1, "end": 1}],
         }),
     }
     handler = Mock()
@@ -371,12 +370,12 @@ async def test_sub_agent_returns_builtin_validation_error_without_calling_handle
 
     client = FakeClient()
     with patch("utils.teams.get_sub_agent_console", return_value=False), \
-            patch("utils.teams.COMMON_TOOLS_HANDLERS", {"ContentSearch": handler}), \
+            patch("utils.teams.COMMON_TOOLS_HANDLERS", {"FileRead": handler}), \
             patch("utils.teams.GLOBAL_MCP_MANAGER.get_registry_snapshot", return_value=([], {})):
         result = await manager._sub_agent_loop(
             "1",
             "Test Engineer",
-            "Use ContentSearch.",
+            "Use FileRead.",
             trace_log,
             client,
         )
@@ -386,7 +385,7 @@ async def test_sub_agent_returns_builtin_validation_error_without_calling_handle
     tool_result = client.requests[1][-1]
     assert tool_result["is_error"] is True
     assert "filename" in tool_result["content"]
-    assert "path_regex" in tool_result["content"]
+    assert "regions" in tool_result["content"]
     assert "Input value: '*.py'" in tool_result["content"]
 
 

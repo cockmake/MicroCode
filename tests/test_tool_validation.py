@@ -7,7 +7,7 @@ from pydantic import Field
 import main as main_module
 from tools import ask_user, todo, understand_image
 from utils import common, memory, skills, tasks, teams
-from utils.common import ContentSearch, FileEdit, FileRead, RunTerminalCommand
+from utils.common import FileEdit, FileRead, RunTerminalCommand
 from utils.tool_validation import (
     ToolArgumentsModel,
     ToolArgumentValidationError,
@@ -99,13 +99,13 @@ def test_normalize_tool_messages_ignores_malformed_tool_calls():
 
 
 def test_parse_tool_arguments_accepts_dict_and_json_object():
-    assert parse_tool_arguments("ContentSearch", {"content_regex": "needle"}) == {
-        "content_regex": "needle"
+    assert parse_tool_arguments("FileRead", {"path": "example.py"}) == {
+        "path": "example.py"
     }
-    assert parse_tool_arguments("ContentSearch", '{"content_regex":"needle"}') == {
-        "content_regex": "needle"
+    assert parse_tool_arguments("FileRead", '{"path":"example.py"}') == {
+        "path": "example.py"
     }
-    assert parse_tool_arguments("ContentSearch", "") == {}
+    assert parse_tool_arguments("FileRead", "") == {}
 
 
 def test_is_tool_error_output_flags_error_strings_denials_and_error_mappings():
@@ -192,18 +192,18 @@ def test_parse_tool_arguments_rejects_unescaped_control_characters():
 def test_validate_builtin_tool_arguments_rejects_unknown_top_level_field():
     with pytest.raises(ToolArgumentValidationError) as exc_info:
         validate_builtin_tool_arguments(
-            "ContentSearch",
+            "FileRead",
             {
-                "content_regex": "needle",
+                "path": "example.py",
                 "filename": "_regex>.*\\.py$",
             },
-            ContentSearch,
+            FileRead,
         )
 
     message = str(exc_info.value)
     assert "filename" in message
     assert "extra_forbidden" in message
-    assert "path_regex" in message
+    assert "regions" in message
     assert r"Input value: '_regex>.*\\.py$'" in message
 
 
@@ -269,6 +269,16 @@ def test_validate_builtin_tool_arguments_returns_normalized_model_dump():
     }
 
 
+def test_validate_builtin_tool_arguments_allows_file_read_without_regions():
+    validated = validate_builtin_tool_arguments(
+        "FileRead",
+        {"path": "example.py"},
+        FileRead,
+    )
+
+    assert validated == {"path": "example.py", "regions": None}
+
+
 def test_tool_argument_models_forbid_extra_fields_at_all_levels():
     class Nested(ToolArgumentsModel):
         value: str
@@ -286,17 +296,17 @@ def test_tool_argument_models_forbid_extra_fields_at_all_levels():
 
 
 def test_tool_definition_registry_rejects_duplicates_and_merges_without_overwrite():
-    definitions, registry = build_tool_definitions(ContentSearch, FileRead)
+    definitions, registry = build_tool_definitions(FileEdit, FileRead)
 
     assert len(definitions) == 2
-    assert registry == {"ContentSearch": ContentSearch, "FileRead": FileRead}
+    assert registry == {"FileEdit": FileEdit, "FileRead": FileRead}
     assert merge_tool_model_registries(registry) == registry
 
     with pytest.raises(ValueError, match="Duplicate built-in tool model"):
-        build_tool_definitions(ContentSearch, ContentSearch)
+        build_tool_definitions(FileEdit, FileEdit)
 
     with pytest.raises(ValueError, match="Duplicate built-in tool model"):
-        merge_tool_model_registries(registry, {"ContentSearch": ContentSearch})
+        merge_tool_model_registries(registry, {"FileEdit": FileEdit})
 
 
 def test_builtin_tool_registries_match_handler_boundaries():

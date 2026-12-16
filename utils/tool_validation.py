@@ -192,7 +192,16 @@ def build_tool_definitions(
         *models: type[ToolArgumentsModel],
 ) -> tuple[list[ChatCompletionFunctionToolParam], dict[str, type[ToolArgumentsModel]]]:
     registry = build_tool_model_registry(*models)
-    return [pydantic_function_tool(model) for model in models], registry
+    tools = []
+    for model in models:
+        tool = pydantic_function_tool(model)
+        # SDK 的 strict 模式强制所有字段必填。允许省略顶层参数时保留模型的必填列表。
+        required = [name for name, field in model.model_fields.items() if field.is_required()]
+        if len(required) < len(model.model_fields):
+            tool["function"]["strict"] = False
+            tool["function"]["parameters"]["required"] = required
+        tools.append(tool)
+    return tools, registry
 
 
 def merge_tool_model_registries(

@@ -1210,7 +1210,7 @@ MCP 配置文件位于 `{paths.mcp_config_file()}`。服务名是唯一标识；
                 "同主模型" if selected_index == 0 else options[selected_index]
             )
             if not set_understand_image_config(
-                bool(current_values.get("enabled", False)),
+                current_values["enabled"],
                 current_values.get("model_key"),
             ):
                 self.console.print(

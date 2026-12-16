@@ -14,7 +14,7 @@ ApprovalScope = Literal["once", "session", "path"]
 
 TOOL_SELECTOR_MEMBERS: dict[str, frozenset[str]] = {
     "File": frozenset(
-        {"FileRead", "FileCreate", "FileEdit", "FilePatch", "ContentSearch", "FileSearch"}
+        {"FileRead", "FileCreate", "FileEdit", "FilePatch"}
     ),
     "Terminal": frozenset({"RunTerminalCommand"}),
     "TaskManager": frozenset(

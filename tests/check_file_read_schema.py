@@ -12,7 +12,7 @@ if str(ROOT_DIR) not in sys.path:
 from openai import pydantic_function_tool
 from pydantic import BaseModel, Field
 
-from utils.common import FileRead
+from utils.common import FILE_TOOLS, FileRead
 from utils.llm_client import AsyncChatAPIClient
 
 
@@ -116,15 +116,17 @@ def _print_result(label: str, schema: dict[str, Any]) -> None:
 
 def main() -> None:
     model_schema = FileRead.model_json_schema()
-    tool = pydantic_function_tool(FileRead)
-    parameters = tool["function"]["parameters"]
+    tool = next(t["function"] for t in FILE_TOOLS if t["function"]["name"] == "FileRead")
+    parameters = tool["parameters"]
+    assert parameters["required"] == model_schema["required"] == ["path"]
+    assert tool["strict"] is False
     complex_schema = ComplexToolArgs.model_json_schema()
     complex_tool = pydantic_function_tool(ComplexToolArgs)
     complex_parameters = complex_tool["function"]["parameters"]
     formatted_complex_parameters = AsyncChatAPIClient(None, "test").format_tools([complex_tool])[0]["function"]["parameters"]
 
     _print_result("FileRead.model_json_schema()", model_schema)
-    _print_result("pydantic_function_tool(FileRead) parameters", parameters)
+    _print_result("Registered FileRead parameters", parameters)
     _print_result("ComplexToolArgs.model_json_schema()", complex_schema)
     _print_result("pydantic_function_tool(ComplexToolArgs) parameters", complex_parameters)
 
@@ -151,10 +153,17 @@ def main() -> None:
     assert formatted_complex_parameters["properties"]["departments"]["items"]["properties"]["members"]["items"]["properties"]["phones"]["items"]["type"] == "string"
     assert formatted_complex_parameters["properties"]["departments"]["items"]["properties"]["offices"]["additionalProperties"]["properties"]["point"]["properties"]["lng"]["type"] == "number"
 
-    assert flat_parameters["properties"]["regions"]["type"] == "array"
-    assert flat_parameters["properties"]["regions"]["minItems"] == 1
-    assert flat_parameters["properties"]["regions"]["items"]["properties"]["start"]["type"] == "integer"
-    assert flat_parameters["properties"]["regions"]["items"]["properties"]["end"]["type"] == "integer"
+    regions_schema = flat_parameters["properties"]["regions"]
+    array_variant = next(
+        variant for variant in regions_schema["anyOf"] if variant.get("type") == "array"
+    )
+    assert array_variant["minItems"] == 1
+    assert {"type": "null"} in regions_schema["anyOf"]
+    block_schema = array_variant["items"]
+    assert block_schema["required"] == ["start", "end"]
+    assert block_schema["additionalProperties"] is False
+    assert block_schema["properties"]["start"]["type"] == "integer"
+    assert block_schema["properties"]["end"]["type"] == "integer"
     assert flat_complex_schema["properties"]["primary_contact"]["properties"]["address"]["anyOf"][0]["properties"]["point"]["properties"]["lat"]["type"] == "number"
     assert flat_complex_schema["properties"]["departments"]["items"]["properties"]["members"]["items"]["properties"]["phones"]["items"]["type"] == "string"
     assert flat_complex_schema["properties"]["departments"]["items"]["properties"]["offices"]["additionalProperties"]["properties"]["city"]["type"] == "string"

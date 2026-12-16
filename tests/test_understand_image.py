@@ -461,6 +461,8 @@ def test_extra_tools_persists_understand_image_config(tmp_path, monkeypatch):
     vision_key = models[1].key
 
     with patch("tools.extra_tools.get_model_manager", return_value=manager):
+        assert is_understand_image_enabled() is True
+        assert set_understand_image_config(False, vision_key)
         assert is_understand_image_enabled() is False
         assert set_understand_image_config(True, vision_key)
         assert is_understand_image_enabled() is True
@@ -479,7 +481,8 @@ def test_extra_tools_persists_understand_image_config(tmp_path, monkeypatch):
         assert is_understand_image_enabled() is True
 
 
-def test_extra_tools_migrates_legacy_model_config(tmp_path, monkeypatch):
+@pytest.mark.parametrize("enabled", [True, False])
+def test_extra_tools_migrates_legacy_model_config(tmp_path, monkeypatch, enabled):
     monkeypatch.setattr("tools.extra_tools.extra_tools_config_file", lambda: tmp_path / "extra_tools.json")
     monkeypatch.setattr("tools.extra_tools.paths.install_makecode_dir", lambda: tmp_path)
     (tmp_path / "model_config.json").write_text(json.dumps({
@@ -487,7 +490,7 @@ def test_extra_tools_migrates_legacy_model_config(tmp_path, monkeypatch):
         "last_selected": None,
         "memory_recall_model": None,
         "image_understanding": {
-            "enabled": True,
+            "enabled": enabled,
             "model": {
                 "base_url": "https://example.com",
                 "api_key": "key",
@@ -498,9 +501,9 @@ def test_extra_tools_migrates_legacy_model_config(tmp_path, monkeypatch):
         "models": [],
     }), encoding="utf-8")
 
-    assert is_understand_image_enabled() is True
+    assert is_understand_image_enabled() is enabled
     saved = json.loads((tmp_path / "extra_tools.json").read_text(encoding="utf-8"))
-    assert saved["UnderstandImage"]["enabled"] is True
+    assert saved["UnderstandImage"]["enabled"] is enabled
     assert saved["UnderstandImage"]["model"]["model_id"] == "vision"
     model_config = json.loads((tmp_path / "model_config.json").read_text(encoding="utf-8"))
     assert "image_understanding" not in model_config
@@ -564,6 +567,9 @@ def test_extra_tools_command_saves_after_choosing_model(tmp_path, monkeypatch):
 def test_extra_tools_config_rolls_back_when_save_fails(tmp_path, monkeypatch):
     monkeypatch.setattr("tools.extra_tools.extra_tools_config_file", lambda: tmp_path / "extra_tools.json")
     monkeypatch.setattr("tools.extra_tools.paths.install_makecode_dir", lambda: tmp_path)
+    (tmp_path / "extra_tools.json").write_text(json.dumps({
+        "UnderstandImage": {"enabled": False, "model": None},
+    }), encoding="utf-8")
     manager = ModelManager(tmp_path)
     models = manager.add_model("https://example.com", "key", ["main", "vision"])
     with (
@@ -573,6 +579,27 @@ def test_extra_tools_config_rolls_back_when_save_fails(tmp_path, monkeypatch):
         assert set_understand_image_config(True, models[1].key) is False
         assert is_understand_image_enabled() is False
         assert get_understand_image_model() is None
+
+
+@pytest.mark.parametrize(("config", "enabled"), [
+    (None, True),
+    ({}, True),
+    ({"UnderstandImage": {"model": None}}, True),
+    ({"UnderstandImage": {"enabled": False, "model": None}}, False),
+])
+def test_understand_image_default_and_explicit_disable_in_tool_sets(tmp_path, monkeypatch, config, enabled):
+    import main as main_module
+    from system.tool_registry import ToolRegistry
+
+    monkeypatch.setattr("tools.extra_tools.paths.install_makecode_dir", lambda: tmp_path)
+    if config is not None:
+        (tmp_path / "extra_tools.json").write_text(json.dumps(config), encoding="utf-8")
+
+    assert is_understand_image_enabled() is enabled
+    assert bool(main_module._image_understanding_tools()) is enabled
+    registry = ToolRegistry(include_delegate_tasks=False)
+    assert ("UnderstandImage" in registry.tool_names([])) is enabled
+    assert ("UnderstandImage" in registry.handlers()) is enabled
 
 
 @pytest.mark.anyio

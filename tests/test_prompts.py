@@ -89,6 +89,16 @@ class PromptPolicyTests(unittest.TestCase):
             self.assertNotIn("Desired content-search shape", prompt)
             self.assertNotIn("/absolute/path", prompt)
 
+    def test_file_read_default_and_edit_fallback_are_consistent_across_agents(self):
+        for prompt in (
+            self._orchestrator_prompt(plan_mode=False),
+            self._orchestrator_prompt(plan_mode=True),
+            self._sub_agent_prompt(),
+        ):
+            self.assertIn("Omit `regions` to read the first 300 lines", prompt)
+            self.assertIn("use FilePatch first", prompt)
+            self.assertIn("Use FileEdit only after FilePatch repeatedly fails or produces an unsatisfactory result", prompt)
+
     def test_prompts_widen_file_context_after_patch_or_edit_failures(self):
         for prompt in (
             self._orchestrator_prompt(plan_mode=False),

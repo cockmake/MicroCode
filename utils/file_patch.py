@@ -45,6 +45,7 @@ class _NoHunkSequence(ValueError):
 
 class FilePatch(ToolArgumentsModel):
     """Apply a strict unified-diff patch with independent per-file transactions.
+    Use FilePatch first for changes to existing files, even for a single file.
 
     Start directly with ``*** Update File: path``, ``*** Add File: path``, or
     ``*** Delete File: path``; no outer wrapper. Read the current file first and copy

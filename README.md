@@ -76,13 +76,11 @@ MakeCode 采用严格的工作区（Workspace）隔离机制。所有路径和�
 
 提供以下基础执行能力：
 
-- `FileRead`：读取文件，可指定行号范围。输出采用 `grep -n` 约定：`行号:原文`（冒号后**无空格**），冒号之后即为逐字节一致的行内容（含缩进），便于直接用于 `FileEdit`；不连续的 region 之间插入 `@@ a-b skipped @@` 断点标记，避免跨空洞拼接。
+- `FileRead`：只传 `path` 或将 `regions` 设为 `null` 时，默认读取前 300 行。要读取其他行，可用 `regions` 指定一个或多个行号区间（从 1 开始，含结束行）。输出格式为 `行号:原文`，不连续的区间之间插入 `@@ a-b skipped @@`。行号前缀和间隔标记不属于原文，不要复制进补丁或替换块。
 - `FileCreate`：仅用于新建并写入文件（目标文件不存在或为空时）。写入后自动触发 Tree-sitter 语法验证，若检测到语法错误会附加详细报错行号作为告警（不回滚写入）。
-- `FileEdit`：用于修改已存在文件。**使用整行搜索替换机制（search_content → replace_content），而非行号范围**。无需先调用 `FileRead`。**分阶定位**：每个块先针对读取时的文件内容定位；暂时无法落位的块会被推迟，再针对已应用块产生的文本重试，因此**链式编辑（块 N 针对块 M 的产物）仍然可用**，且不依赖块的书写顺序。匹配为整行匹配，先精确匹配，再允许忽略行尾空白与整块统一缩进偏移（替换内容按同一偏移自动重排）。每个块必须唯一命中；只要有任何块始终无法落位，就**整批拒绝并一次性报出全部问题**（含候选行号、最接近区域的 unified diff、“被前一个块改掉”与行号前缀误抄的定向提示）。应用时按行号倒序 splice，写入采用同目录临时文件 + 原子替换，保留原换行风格、末尾有无换行、BOM 与文件权限位；非 UTF-8 与二进制文件直接拒绝编辑。
 - `FilePatch`：用于应用单文件或多文件补丁，直接以 `*** Update File: path`、`*** Add File: path` 或 `*** Delete File: path` 开头，以 `patch` 字符串结尾作为补丁结束，不使用外层包裹标记。Update hunk 遵循标准 unified diff：`@@` 之后的未修改上下文行必须以一个空格开头，删除行以 `-` 开头，新增行以 `+` 开头；纯新增使用零旧行范围（如 `@@ -0,0 +1,1 @@`），空文件也允许使用裸 `@@`；Add File 的内容每行以一个 `+` 开头。每个实际文件在一个补丁中只能出现一次（包括大小写不同但指向同一 inode 的路径）。每个文件会独立解析、校验、匹配和提交；单个文件失败不会阻塞其他文件，同一文件内任意 hunk 失败则该文件不写入。已有文件通过临时文件替换，保留原始行尾、BOM 与权限位。路径会先解析 `.`、`..` 和符号链接，解析结果超出 workspace 时对本次补丁统一请求批准。
-- `ContentSearch`：作为终端内容搜索（`grep`/`rg`/`findstr`/`Select-String`）的后备，通过 `content_regex` 在 `root_dir` 下递归搜索文本文件内容，并可用 `path_regex` 按文件绝对路径正则过滤；支持 `context_size` 指定每个匹配行前后包含的上下文行数（默认为 1）；正则使用 Python 语法。输出按文件分组，每个文件只显示一次 `File: path` 标题；命中行 `行号:原文`、上下文行 `行号-原文`，均无分隔空格，不连续区间之间插入 `@@ a-b skipped @@`。自动排除常见构建/依赖目录（`build`、`dist`、`__pycache__`、`node_modules`、`target`、`venv`、`site-packages`、`htmlcov`）和 `.` 开头的隐藏目录，减少无关匹配。
-- `FileSearch`：在 `root_dir` 下递归搜索文件和目录，通过 `path_regex` 按绝对路径正则匹配，支持类型过滤（`file`/`dir`/`all`）。目录使用 `[DIR] path/` 标记，文件结果去重并排序；自动排除隐藏目录和构建/依赖目录，最多返回 500 条结果。作为终端搜索（`find`/`rg --files`）的后备使用。
-- `RunTerminalCommand`：执行非交互式终端命令。Linux 打包版中，命令不继承 PyInstaller 注入的 `LD_LIBRARY_PATH`（还原为启动前的值，没有则移除），避免系统工具加载打包内的旧库。
+- `FileEdit`：按整行搜索替换（`search_content` → `replace_content`）。**修改已有文件时，即使只改一个文件也先用 `FilePatch`，仅在它连续失败或效果不理想时才用 `FileEdit`。** 同一文件的替换块按原文顺序一次提交，不能引用前一个块替换后的内容。匹配时先精确匹配，再允许忽略行尾空白或整块统一的缩进偏移。非 UTF-8 和二进制文件不支持编辑。
+- `RunTerminalCommand`：执行非交互式终端命令，文件、路径和文本搜索也通过此工具完成（如 `grep`/`rg`/`find`）。Linux 打包版中，命令不继承 PyInstaller 注入的 `LD_LIBRARY_PATH`（还原为启动前的值，没有则移除），避免系统工具加载打包内的旧库。
 
 #### 📋 Tree-sitter 语法验证（`system/ts_validator.py`）
 
@@ -103,7 +101,7 @@ MakeCode 采用严格的工作区（Workspace）隔离机制。所有路径和�
 ### 2.4 文件访问控制机制（`utils/file_access.py`）
 
 - **细粒度文件级锁**：多智能体并发读写时，采用文件级 `RLock` 而非全局锁，提升并发性能。
-- **整批原子编辑**：`FileEdit` 先在快照上定位全部编辑块并校验唯一性，暂时无法落位或与已接受块重叠的块推迟到下一阶段重试；只要有任何块始终无法落位即整批拒绝、不写入任何修改；全部落位后按倒序 splice 并原子替换文件。
+- **整批原子编辑**：`FileEdit` 在同一份原文快照上按顺序匹配所有编辑块。只有匹配序列唯一且修改不冲突时，才会原子替换文件，并保留原换行风格、末尾有无换行、BOM 与文件权限位。匹配失败时整批拒绝，不写入任何修改。
 
 ### 2.5 高危操作人工拦截（HITL）机制
 
@@ -454,7 +452,7 @@ MakeCode 支持主智能体主动读取本地图片或网络图片，并额外�
 
 - **可插拔注册**：工具定义、参数模型和 handler 都放在 `tools/understand_image.py`，由 `main.py` 显式接入主 Agent 工具集；子智能体默认不继承该工具
 - **两个参数**：`prompt`（分析指令）和 `image_url`（工作区相对/绝对本地路径，或 `http(s)` URL）
-- **独立配置**：通过 `/extra-tools` 打开额外工具面板，可开关 UnderstandImage 并指定处理模型；关闭时不暴露给主 Agent。未指定模型时回退到当前主模型
+- **独立配置**：通过 `/extra-tools` 打开额外工具面板，可开关 UnderstandImage 并指定处理模型；默认开启，关闭时不暴露给主 Agent。未指定模型时回退到当前主模型
 - **双协议请求**：额外调用走现有 OpenAI Chat Completions / Anthropic Messages 适配器，图片以内联 bytes 重建为 `image_url` 或 `image` 块
 - **类型限制**：仅接受 gif / jpg/jpeg / png / webp；按文件内容识别类型，扩展名不符时以内容为准
 
@@ -632,7 +630,7 @@ Agent/
 ├─ utils/
 │  ├─ llm_client.py         # LLM 标准适配器 (Chat vs Response) 
 │  ├─ hitl.py               # 高危操作人工拦截与可视化 UI
-│  ├─ common.py             # 文件/终端/搜索等基础工具
+│  ├─ common.py             # 文件/终端等基础工具
 │  ├─ skills.py             # 技能工具与内容加载
 │  ├─ skill_catalog.py      # 轻量技能发现与优先级去重
 │  ├─ file_access.py        # 文件访问控制与细粒度并发锁
@@ -759,7 +757,7 @@ flowchart TD
 - `main.py` 是总编排器，负责与模型对话、处理工具调用、推进主循环。
 - `init.py` 提供工作区选择与模型配置初始化。
 - `prompts.py` 集中管理所有 LLM Prompt，便于维护和参数化。
-- `utils/common.py` 提供文件读写、按行编辑、文本搜索、通配符文件发现和终端命令执行能力。
+- `utils/common.py` 提供文件读写、按行编辑和终端命令执行能力。
 - `utils/hitl.py` 负责高风险命令的安全拦截、全局并发锁追踪，以及基于 TUI 阻止破坏性操作。
 - `utils/file_access.py` 实现文件访问控制机制：工作区文件级细粒度并发锁。
 - `utils/tasks.py` 维护任务 DAG、状态流转与 runnable frontier。
@@ -1299,7 +1297,7 @@ headless 每轮请求前会执行与 TUI 相同的两层上下文压缩，并通
 
 ### 9.2 路径越界
 
-`FileRead` / `FileCreate` / `FileEdit` / `FilePatch` / `ContentSearch` / `FileSearch` 默认以工作区为边界；解析后超出工作区的路径需要经过统一批准。
+`FileRead` / `FileCreate` / `FileEdit` / `FilePatch` 默认以工作区为边界；解析后超出工作区的路径需要经过统一批准。
 
 ### 9.3 终端命令失败
 

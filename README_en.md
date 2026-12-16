@@ -77,13 +77,11 @@ chosen **Workspace Directory (`WORKDIR`)**, not the location of the MakeCode sou
 
 Provides the following execution primitives:
 
-- `FileRead`: read file contents, optionally by line range. Output follows the `grep -n` convention: `<line number>:<verbatim line>` with **no space after the colon**, so everything after the first colon is the exact line content (indentation included) and can be fed straight into `FileEdit`. Non-adjacent regions are separated by an `@@ a-b skipped @@` marker so lines are never concatenated across a gap.
+- `FileRead`: supply only `path` or set `regions` to `null` to read the first 300 lines by default. For other lines, pass one or more 1-based, inclusive ranges in `regions`. Output uses `<line number>:<verbatim line>` with `@@ a-b skipped @@` between non-adjacent ranges. Do not copy the line-number prefixes or gap markers into patches or replacement blocks.
 - `FileCreate`: only for creating and writing a NEW file (when target file does not exist or is empty). Tree-sitter syntax validation runs after writing; detected syntax errors are appended as a warning with line numbers and do not roll back the write.
-- `FileEdit`: modify an existing file. **Uses whole-line search-and-replace (search_content → replace_content) instead of line number ranges**. No prior `FileRead` call is required. **Staged matching**: every block is first matched against the file as it was read; a block that cannot be placed yet is deferred and retried against the text the applied blocks produced, so **chaining one block onto another block's output still works** regardless of the order the blocks are written in. Matching is whole-line: exact first, then tolerating trailing whitespace and a uniform indentation shift (the replacement is re-indented by the same amount). Each block must match exactly one location; if any block never resolves, the **whole batch is rejected and every problem is reported at once** (candidate line numbers, a unified diff against the closest region, plus targeted hints for "an earlier block rewrote those lines" and for copied line-number prefixes). Applying splices bottom-up, and the commit uses a same-directory temp file plus an atomic replace that preserves the original line endings, trailing-newline state, BOM and file mode. Non-UTF-8 and binary files are refused outright.
 - `FilePatch`: apply a patch affecting one or more files, starting directly with `*** Update File: path`, `*** Add File: path`, or `*** Delete File: path`. The patch ends at the end of the `patch` string, with no outer wrapper. Update hunks follow standard unified diff syntax: every unchanged context line after `@@` starts with exactly one space, removed lines start with `-`, and added lines start with `+`; pure insertions use a zero-old-line header such as `@@ -0,0 +1,1 @@` (a bare `@@` is also allowed for an empty file); `Add File` content uses one `+` prefix per line. Each actual file may appear only once in a patch, including paths that differ only by case but resolve to the same inode. Each file is parsed, validated, matched, and committed independently; one file failing does not block the others, while any hunk failure leaves that file untouched. Existing files preserve their original line endings, BOM, and mode during per-file atomic replacement. Paths resolve `.`, `..`, and symlinks first; paths outside the workspace trigger one approval for the whole patch.
-- `ContentSearch`: a fallback for terminal content searches (`grep`/`rg`/`findstr`/`Select-String`); recursively search text file contents under `root_dir` with `content_regex`, optionally filtering files by absolute path with `path_regex`; supports `context_size` to include that many lines before and after each match (default: 1); regex uses Python syntax. Output is grouped by file with one `File: path` header per file, then follows the same `grep -n` convention: matched lines as `<line number>:<verbatim line>`, context lines as `<line number>-<verbatim line>`, both without a separator space, and non-adjacent ranges separated by `@@ a-b skipped @@`. Automatically excludes common build/dependency directories (`build`, `dist`, `__pycache__`, `node_modules`, `target`, `venv`, `site-packages`, `htmlcov`) and hidden directories (starting with `.`) to reduce irrelevant matches.
-- `FileSearch`: recursively search files and directories under `root_dir`, matching `path_regex` against absolute paths; supports type filtering (`file`/`dir`/`all`). Directories use `[DIR] path/`, while file results are deduplicated and sorted. Automatically excludes hidden and build/dependency directories and returns up to 500 items. Use as a fallback to terminal search (`find`/`rg --files`).
-- `RunTerminalCommand`: run a non-interactive terminal command. In the packaged Linux build, commands do not inherit the `LD_LIBRARY_PATH` injected by PyInstaller (it is restored to its pre-launch value, or removed if there was none), so system tools never load the older bundled libraries.
+- `FileEdit`: replace whole lines (`search_content` → `replace_content`). **Use `FilePatch` first, even for a single file. Use `FileEdit` only after `FilePatch` repeatedly fails or produces an unsatisfactory result.** Submit all blocks for one file in original file order in a single call. A block cannot target text produced by an earlier block. Matching tries exact lines first, then tolerates trailing whitespace or a uniform indentation shift. Non-UTF-8 and binary files are rejected.
+- `RunTerminalCommand`: run non-interactive terminal commands, including file, path, and text searches (e.g., `grep`/`rg`/`find`). In the packaged Linux build, commands do not inherit the `LD_LIBRARY_PATH` injected by PyInstaller (it is restored to its pre-launch value, or removed if there was none), so system tools never load the older bundled libraries.
 
 #### 📋 Tree-sitter Syntax Validation (`system/ts_validator.py`)
 
@@ -108,7 +106,7 @@ Implementation details:
 ### 2.4 File Access Control Mechanism (`utils/file_access.py`)
 
 - **Fine-Grained File-Level Locks**: Multi-agent concurrent read/write uses per-file `RLock` instead of a global lock, improving concurrency performance.
-- **Atomic Batch Editing**: `FileEdit` locates every block against the snapshot and validates uniqueness before touching the file. Blocks that cannot be placed yet, or that overlap an already-accepted block, are deferred to the next stage and retried. If any block never resolves the whole batch is rejected without writing; once all blocks resolve, spans are spliced bottom-up and the file is replaced atomically.
+- **Atomic Batch Editing**: `FileEdit` matches all blocks in order against one snapshot. Only a unique sequence with no conflicting changes is applied. The atomic replacement preserves line endings, trailing-newline state, BOM, and file mode. If matching fails, the entire batch is rejected without writing.
 - **Transactional Dependency Rollback**: `UpdateTasksDependencies` automatically rolls back the entire update batch on
   topology validation failure, maintaining data consistency.
 
@@ -476,7 +474,7 @@ The orchestrator can analyze a local image file or a public image URL by making 
 
 - **Pluggable registration**: tool schema, argument model, and handler live in `tools/understand_image.py` and are wired into the main Agent tool set from `main.py`; sub-agents do not inherit this tool by default
 - **Two arguments**: `prompt` (the analysis instruction) and `image_url` (a workspace-relative/absolute local path, or an `http(s)` URL)
-- **Dedicated config**: `/extra-tools` opens the extra-tools panel to enable/disable UnderstandImage and choose its processing model; when disabled it is not exposed to the main agent. If no model is chosen, it falls back to the current main model
+- **Dedicated config**: `/extra-tools` opens the extra-tools panel to enable/disable UnderstandImage and choose its processing model; enabled by default, and when disabled it is not exposed to the main agent. If no model is chosen, it falls back to the current main model
 - **Dual-protocol request**: the extra call uses the existing OpenAI Chat Completions / Anthropic Messages adapters, rebuilding inline image bytes into `image_url` or `image` blocks
 - **Type limits**: gif / jpg/jpeg / png / webp only; content type wins over file extension
 
@@ -655,7 +653,7 @@ Agent/
 ├─ utils/
 │  ├─ llm_client.py         # Async LLM adapters (OpenAI Chat / Anthropic Messages)
 │  ├─ hitl.py               # Human-In-The-Loop interceptor and UI
-│  ├─ common.py             # file / terminal / grep primitives
+│  ├─ common.py             # file / terminal primitives
 │  ├─ skills.py             # skill tools and content loading
 │  ├─ skill_catalog.py      # lightweight skill discovery and priority deduplication
 │  ├─ file_access.py        # file access control and fine-grained concurrency locks
@@ -782,7 +780,7 @@ flowchart TD
 - `main.py` is the main orchestrator, handling model conversations, tool calls, and the main loop.
 - `init.py` provides workspace selection and model configuration initialization.
 - `prompts.py` centrally manages all LLM prompts for easier maintenance and parameterization.
-- `utils/common.py` provides file read/write, line-based editing, text search, glob-based file discovery, and terminal command execution.
+- `utils/common.py` provides file read/write, line-based editing, and terminal command execution.
 - `utils/hitl.py` manages secure interception of high-risk commands and destructive operations through a globally
   queued TUI, complete with trace context for concurrency safety.
 - `utils/file_access.py` implements fine-grained per-file concurrency locks for workspace file operations.
@@ -1332,7 +1330,7 @@ If model calls fail, use the `/models` command to check:
 
 ### 9.2 Path escapes workspace
 
-`FileRead`, `FileCreate`, `FileEdit`, `FilePatch`, `ContentSearch`, and `FileSearch` enforce workspace boundaries by default. Resolved paths outside the workspace require unified approval.
+`FileRead`, `FileCreate`, `FileEdit`, and `FilePatch` enforce workspace boundaries by default. Resolved paths outside the workspace require unified approval.
 
 ### 9.3 Terminal command failures
 

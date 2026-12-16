@@ -33,6 +33,7 @@ _OUTPUT_TRUNCATION_MARKER_PATTERN = re.compile(
 )
 _OUTPUT_TRUNCATION_MAX_TOKENS = 12000
 _OUTPUT_TRUNCATION_EDGE_TOKENS = 6000
+_FILE_READ_DEFAULT_LINE_COUNT = 300
 _UTF8_BOM = b"\xef\xbb\xbf"
 
 
@@ -59,17 +60,8 @@ def _is_binary_file(filepath: Path) -> bool:
                 return True
         return False
     except Exception as exc:
-        log_error_traceback("ContentSearch binary file check", exc)
+        log_error_traceback("Binary file check", exc)
         return True
-
-
-def _normalized_search_path(path: Path) -> str:
-    return path.resolve().as_posix()
-
-
-def _is_excluded_dir_path(rel_path: Path, is_dir: bool, exclude_dirs: set[str]) -> bool:
-    dir_parts = rel_path.parts if is_dir else rel_path.parts[:-1]
-    return any(part.startswith(".") or part in exclude_dirs for part in dir_parts)
 
 
 def _align_truncation_to_lines(text: str) -> str:
@@ -453,7 +445,7 @@ class ReadBlock(ToolArgumentsModel):
 
 class FileRead(ToolArgumentsModel):
     """
-    Read contents of a file. Reads only the specified line ranges.
+    Read a text file. Omit `regions` or pass null to read the first 300 lines by default.
 
     LINE NUMBERING:
     - Line numbers are 1-indexed (first line is 1, not 0)
@@ -463,26 +455,25 @@ class FileRead(ToolArgumentsModel):
     - Each line is rendered as `<line number>:<verbatim line content>`. Everything after
       the FIRST colon is the exact file content, including its indentation.
     - The `<line number>:` prefix is display-only and is NOT part of the file. Never copy
-      it into FileEdit's search_content or replace_content.
+      it into FilePatch hunks or FileEdit blocks.
     - Non-adjacent regions are separated by a `@@ <a>-<b> skipped @@` marker. Lines on
       opposite sides of that marker are NOT adjacent in the file.
 
-    READING GUIDELINES:
-    1. PREFER providing MULTIPLE regions in a SINGLE call rather than multiple separate calls.
-       Example: regions=[{"start":1,"end":150},{"start":300,"end":450}]
-    2. Overlapping or adjacent regions will be automatically merged for efficiency.
-
-    WORKFLOW: Before calling FileRead, estimate all line ranges you need, then provide them all at once.
+    For specific lines, request all needed ranges in one call. Overlapping or adjacent
+    ranges are merged. Example: regions=[{"start":1,"end":150},{"start":300,"end":450}]
     """
 
     path: str = Field(
         ...,
         description="Path to the file to read, relative to workspace by default. Paths outside workspace require user permission."
     )
-    regions: list[ReadBlock] = Field(
-        ...,
+    regions: list[ReadBlock] | None = Field(
+        default=None,
         min_length=1,
-        description="List of line ranges to read. Must contain at least one region. PREFER: Provide MULTIPLE regions in a SINGLE call rather than multiple separate calls. Example: regions=[{start:1,end:100},{start:200,end:300}]"
+        description=(
+            "Optional non-empty list of inclusive line ranges. "
+            "If omitted or null, defaults to the first 300 lines."
+        ),
     )
 
     @field_validator("regions", mode="before")
@@ -538,7 +529,7 @@ def merge_intervals(intervals: list[list[int]]) -> list[list[int]]:
 
 
 def file_read(
-        path: str, regions: list[dict[str, Any]]
+        path: str, regions: list[dict[str, Any]] | None = None
 ) -> str:
     try:
         try:
@@ -565,19 +556,15 @@ def file_read(
             lines = text.splitlines()
             total_lines = len(lines)
 
-        # 读取指定区域
-        # 收集所有有效区间（regions已经是经过model_validate的ReadBlock列表）
+        if validated_regions is None:
+            validated_regions = [ReadBlock(start=1, end=_FILE_READ_DEFAULT_LINE_COUNT)]
+
         intervals = []
         for region in validated_regions:
-            s = region.start
-            e = region.end
-
-            # 边界约束
-            s = max(1, s)
-            e = min(total_lines, e)
-
-            if s <= e:
-                intervals.append([s, e])
+            start = max(1, region.start)
+            end = min(total_lines, region.end)
+            if start <= end:
+                intervals.append([start, end])
 
         if not intervals:
             return f"File: {path}, Total lines: {total_lines}\n(No valid lines to read)"
@@ -612,7 +599,7 @@ class FileCreate(ToolArgumentsModel):
 
     CRITICAL REQUIREMENTS:
     1. Use this tool ONLY when the target file does NOT exist yet, or is empty.
-    2. If the file already exists and has content, use FileEdit.
+    2. If the file already exists and has content, use FilePatch first.
     3. Parent directories will be automatically created if they don't exist.
 
     ENCODING: Files are written in UTF-8 encoding.
@@ -650,7 +637,7 @@ def file_create(path: str, content: str) -> str:
                     return (
                         f"Error: File {path} already exists and is not empty. "
                         "FileCreate is only for creating new files or writing to empty ones. "
-                        "For modifications, use FileEdit."
+                        "For modifications, use FilePatch first."
                     )
             fp.parent.mkdir(parents=True, exist_ok=True)
 
@@ -682,7 +669,7 @@ class EditBlock(ToolArgumentsModel):
             "1. You MUST include sufficient context (2-3 unchanged lines before and after the target) "
             "so that the block matches exactly one location in the file. "
             "2. Whole lines only, with the original indentation. "
-            "3. Never include FileRead's or ContentSearch's '<line number>:' prefix, never wrap the "
+            "3. Never include FileRead's '<line number>:' prefix, never wrap the "
             "block in ``` fences, and never use '...' to skip lines."
         ),
     )
@@ -715,7 +702,8 @@ class EditBlock(ToolArgumentsModel):
 
 class FileEdit(ToolArgumentsModel):
     """
-    Replace whole-line blocks in an existing file.
+    Replace whole-line blocks in an existing file. Use FileEdit only after FilePatch
+    repeatedly fails or produces an unsatisfactory result.
 
     HOW TO USE PERFECTLY:
     1. Provide the exact lines to change in `search_content`, adding 2-3 lines of unchanged
@@ -736,7 +724,7 @@ class FileEdit(ToolArgumentsModel):
     WARNINGS:
     - Never invent code or guess indentation.
     - Never use `...` to skip code.
-    - Never copy the `<line number>:` prefix from FileRead or ContentSearch output.
+    - Never copy the `<line number>:` prefix from FileRead output.
     - If your search block is not unique, include more context lines.
     """
 
@@ -1116,7 +1104,7 @@ def _numbered_prefix_hint(search_lines: list[str], file_lines: list[str]) -> str
             return ""
 
     return (
-        "Every line of this block carries a FileRead/ContentSearch '<line number>:' prefix. "
+        "Every line of this block carries a FileRead '<line number>:' prefix. "
         "That prefix is display-only and is not part of the file. Resubmit the block with "
         "the prefixes removed."
     )
@@ -1454,319 +1442,6 @@ def file_edit(path: str, edits: Any) -> str:
         return f"Error: {e}"
 
 
-class ContentSearch(ToolArgumentsModel):
-    """
-    Fallback regex search over text-file contents.
-
-    Prefer RunTerminalCommand with grep/rg, findstr, Select-String, or an equivalent
-    command for most content searches.
-    Use this tool only when the terminal is unavailable, restricted, or cannot easily
-    return numbered, copyable match lines.
-
-    OUTPUT FORMAT (same convention as `grep -n`):
-    - Results are grouped by file with one `File: <path>` header before that file's lines.
-    - Matched lines are rendered as `<line number>:<verbatim line content>`, context lines
-      as `<line number>-<verbatim line content>`. Everything after the first separator is
-      the exact file content, including its indentation.
-    - That prefix is display-only and is NOT part of the file. Never copy it into FileEdit.
-    - Non-adjacent ranges are separated by a `@@ <a>-<b> skipped @@` marker.
-
-    AUTO-EXCLUDED:
-    - Binary files (detected by null bytes)
-    - Hidden directories (starting with '.'), unless the hidden directory itself is specified as root_dir
-    - Build/dependency dirs: build, dist, __pycache__, node_modules, target, venv, site-packages, htmlcov
-
-    LIMITS:
-    - Maximum 500 matches returned (truncated if exceeded)
-    - For large codebases, use specific root_dir to narrow scope
-    """
-
-    content_regex: str = Field(
-        ...,
-        description=(
-            "Python regex pattern to search for in the file contents. "
-            "Use this tool only as a fallback when a terminal search cannot produce numbered match lines."
-        ),
-    )
-    root_dir: str = Field(
-        default=".",
-        description="Root directory to recursively search, relative to workspace by default. Paths outside workspace require user permission. Pinpoint specific source folders (e.g., 'src', 'app') to avoid scanning dependency directories.",
-    )
-    path_regex: str = Field(
-        default=".*",
-        description="Python regex pattern matched against each file's absolute normalized path. Defaults to '.*'.",
-    )
-    context_size: int = Field(
-        default=1,
-        ge=0,
-        description="Number of context lines to include before and after each matched line.",
-    )
-
-
-def content_search(
-        content_regex: str,
-        root_dir: str = ".",
-        path_regex: str = ".*",
-        context_size: int = 1,
-) -> str:
-    if context_size < 0:
-        return f"Error: context_size must be non-negative, got {context_size}."
-
-    try:
-        regex = re.compile(content_regex)
-    except re.error as e:
-        log_error_traceback("ContentSearch content regex compile", e)
-        return f"Error: Invalid content_regex '{content_regex}': {e}"
-
-    try:
-        file_path_pattern = re.compile(path_regex)
-    except re.error as e:
-        log_error_traceback("ContentSearch path regex compile", e)
-        return f"Error: Invalid path_regex '{path_regex}': {e}"
-
-    results = {}
-    total_matches = 0
-    MAX_MATCHES = 500
-
-    try:
-        base_dir = safe_path(root_dir, "ContentSearch")
-        if not base_dir.is_dir():
-            return f"Error: Root directory '{root_dir}' not found or is not a directory."
-    except Exception as e:
-        log_error_traceback("ContentSearch resolve root dir", e)
-        return f"Error resolving root directory: {e}"
-
-    EXCLUDE_DIRS = {
-        "build", "dist", "__pycache__", "node_modules", "target",
-        "venv", "site-packages", "htmlcov"
-    }
-
-    try:
-        for root, dirs, files in os.walk(base_dir):
-            dirs[:] = [d for d in dirs if not d.startswith(".") and d not in EXCLUDE_DIRS]
-
-            for file in files:
-                filepath = Path(root) / file
-                try:
-                    rel_path = filepath.relative_to(base_dir)
-                except ValueError:
-                    continue
-
-                if not file_path_pattern.search(_normalized_search_path(filepath)):
-                    continue
-
-                rel_path_str = rel_path.as_posix()
-
-                if _is_binary_file(filepath):
-                    continue
-
-                matched_line_numbers = []
-                try:
-                    with open(filepath, encoding="utf-8-sig", errors="ignore") as f:
-                        file_lines = f.readlines()
-
-                    for i, line in enumerate(file_lines, 1):
-                        if regex.search(line):
-                            matched_line_numbers.append(i)
-                            total_matches += 1
-                            if total_matches >= MAX_MATCHES:
-                                break
-                except Exception as exc:
-                    log_error_traceback(f"ContentSearch file read: {filepath}", exc)
-                    continue
-
-                if matched_line_numbers:
-                    context_ranges: list[tuple[int, int]] = []
-                    for line_number in matched_line_numbers:
-                        start = max(1, line_number - context_size)
-                        end = min(len(file_lines), line_number + context_size)
-                        if context_ranges and start <= context_ranges[-1][1] + 1:
-                            context_ranges[-1] = (context_ranges[-1][0], max(context_ranges[-1][1], end))
-                        else:
-                            context_ranges.append((start, end))
-
-                    output_lines = []
-                    matched_line_set = set(matched_line_numbers)
-                    previous_end = None
-                    for start, end in context_ranges:
-                        if previous_end is not None:
-                            output_lines.append(f"@@ {previous_end + 1}-{start - 1} skipped @@")
-                        for line_number in range(start, end + 1):
-                            marker = ":" if line_number in matched_line_set else "-"
-                            output_lines.append(
-                                f"{line_number}{marker}{file_lines[line_number - 1].rstrip('\n')}"
-                            )
-                        previous_end = end
-                    results[rel_path_str] = output_lines
-
-                if total_matches >= MAX_MATCHES:
-                    break
-
-            if total_matches >= MAX_MATCHES:
-                break
-
-    except Exception as e:
-        log_error_traceback("ContentSearch walk execution", e)
-        return f"Error during content search: {e}"
-
-    if not results:
-        return f"No matches found for content_regex '{content_regex}' in root_dir '{root_dir}' matching path_regex '{path_regex}'."
-
-    output_blocks = []
-    if base_dir != _workdir():
-        output_blocks.append(f"(paths relative to {base_dir.as_posix()})")
-        output_blocks.append("")
-    for file_path, lines in results.items():
-        output_blocks.append(f"File: {file_path}")
-        output_blocks.extend(lines)
-        output_blocks.append("")
-
-    if total_matches >= MAX_MATCHES:
-        output_blocks.append(
-            f"\n[!] Notice: Output truncated to first {MAX_MATCHES} matched lines to prevent context overflow."
-        )
-
-    return truncate_output("\n".join(output_blocks).strip(), line_aligned=True)
-
-
-class FileSearch(ToolArgumentsModel):
-    """
-    Fallback search for files and directories by absolute-path regex.
-
-    Prefer RunTerminalCommand with find, ls, rg --files, Get-ChildItem, or an equivalent
-    command for most path searches. Use this tool only when the terminal is unavailable,
-    restricted, or cannot easily return absolute paths with a file/directory distinction.
-
-    OUTPUT FORMAT:
-    - Files are listed once as plain relative paths; directories use `[DIR] path/`.
-    - Results are deduplicated, with sorted directories before sorted files.
-
-    AUTO-EXCLUDED:
-    - Hidden directories (starting with '.'), unless the hidden directory itself is specified as root_dir
-    - Build/dependency dirs: build, dist, __pycache__, node_modules, target, venv, site-packages, htmlcov
-
-    LIMITS:
-    - Maximum 500 items returned (truncated if exceeded)
-    - For large codebases, use specific root_dir to narrow scope
-    """
-
-    path_regex: str = Field(
-        default=".*",
-        description=(
-            "Python regex pattern matched against each item's absolute normalized path. Defaults to '.*'. "
-            "Use this tool only as a fallback when a terminal search cannot produce absolute paths with a file/directory distinction."
-        ),
-    )
-    root_dir: str = Field(
-        default=".",
-        description=(
-            "Root directory to recursively search, relative to workspace by default. Paths outside workspace require user permission. "
-            "Pinpoint specific source folders (e.g., 'src', 'app') to avoid scanning dependency directories."
-        ),
-    )
-    type: str = Field(
-        default="all",
-        description=(
-            "Type of items to return: 'file' for files only, 'dir' for directories only, "
-            "'all' for both files and directories. Defaults to 'all'."
-        ),
-    )
-
-
-def file_search(
-        path_regex: str = ".*",
-        root_dir: str = ".",
-        type: str = "all",
-) -> str:
-    EXCLUDE_DIRS = {
-        "build", "dist", "__pycache__", "node_modules", "target",
-        "venv", "site-packages", "htmlcov"
-    }
-    MAX_ITEMS = 500
-
-    # Validate type parameter
-    if type not in ("file", "dir", "all"):
-        return f"Error: Invalid type '{type}'. Must be 'file', 'dir', or 'all'."
-
-    try:
-        regex = re.compile(path_regex)
-    except re.error as e:
-        log_error_traceback("FileSearch path regex compile", e)
-        return f"Error: Invalid path_regex '{path_regex}': {e}"
-
-    # Determine item type label for output
-    type_label = {"file": "file(s)", "dir": "director(ies)", "all": "item(s)"}[type]
-
-    try:
-        base_dir = safe_path(root_dir, "FileSearch")
-        if not base_dir.is_dir():
-            return f"Error: Root directory '{root_dir}' not found or is not a directory."
-    except Exception as e:
-        log_error_traceback("FileSearch resolve root dir", e)
-        return f"Error resolving root directory: {e}"
-
-    try:
-        matched_files: set[str] = set()
-        matched_dirs: set[str] = set()
-        for root, dirs, files in os.walk(base_dir):
-            dirs[:] = [d for d in dirs if not d.startswith(".") and d not in EXCLUDE_DIRS]
-
-            entries: list[tuple[Path, bool]] = []
-            if type in ("dir", "all"):
-                entries.extend((Path(root) / d, True) for d in dirs)
-            if type in ("file", "all"):
-                entries.extend((Path(root) / f, False) for f in files)
-
-            for item, is_dir in entries:
-                if len(matched_files) + len(matched_dirs) >= MAX_ITEMS:
-                    break
-
-                # Relative to base_dir for display
-                try:
-                    rel_path = item.relative_to(base_dir)
-                except ValueError:
-                    continue
-
-                if _is_excluded_dir_path(rel_path, is_dir, EXCLUDE_DIRS):
-                    continue
-
-                if not regex.search(_normalized_search_path(item)):
-                    continue
-
-                rel_str = rel_path.as_posix()
-                if is_dir:
-                    matched_dirs.add(rel_str)
-                else:
-                    matched_files.add(rel_str)
-
-            if len(matched_files) + len(matched_dirs) >= MAX_ITEMS:
-                break
-
-        total_count = len(matched_files) + len(matched_dirs)
-        if total_count == 0:
-            return f"No {type_label} found matching path_regex '{path_regex}' in root_dir '{root_dir}'."
-
-        # Format output: directories always with [DIR] prefix and trailing /
-        sorted_files = sorted(matched_files)
-        sorted_dirs = sorted(matched_dirs)
-        lines = [f"[DIR] {d}/" for d in sorted_dirs] + list(sorted_files)
-
-        if base_dir == _workdir():
-            output = f"Found {total_count} {type_label} matching path_regex '{path_regex}' in root_dir '{root_dir}':\n\n"
-        else:
-            output = f"Found {total_count} {type_label} matching path_regex '{path_regex}' in root_dir '{root_dir}' (paths relative to {base_dir.as_posix()}):\n\n"
-        output += "\n".join(lines)
-
-        if total_count >= MAX_ITEMS:
-            output += f"\n\n[!] Notice: Output truncated to first {MAX_ITEMS} items."
-
-        return truncate_output(output)
-
-    except Exception as e:
-        log_error_traceback("FileSearch execution", e)
-        return f"Error during file search: {e}"
-
-
 class GetSystemTime(ToolArgumentsModel):
     """
     Get the exact current system time.
@@ -1790,8 +1465,6 @@ FILE_TOOLS, FILE_TOOL_MODELS = build_tool_definitions(
     FileCreate,
     FileEdit,
     FilePatch,
-    ContentSearch,
-    FileSearch,
 )
 TERMINAL_TOOLS, TERMINAL_TOOL_MODELS = build_tool_definitions(RunTerminalCommand)
 SYSTEM_TIME_TOOLS, SYSTEM_TIME_TOOL_MODELS = build_tool_definitions(GetSystemTime)
@@ -1811,8 +1484,8 @@ FILE_NAMESPACE = {
         "IMPORTANT: Use FileCreate only to create/write new or completely empty files. "
         "Prefer FilePatch as the default for existing-file modifications, including "
         "single-file changes, multi-file changes, and complete unified-diff patches. "
-        "Use FileEdit only as a fallback for localized search-and-replace edits in one "
-        "existing file when FilePatch is not a good fit."
+        "Use FileEdit only after FilePatch repeatedly fails or produces an "
+        "unsatisfactory result."
     ),
     "tools": FILE_TOOLS,
 }
@@ -1834,8 +1507,6 @@ COMMON_TOOLS_HANDLERS = {
     "RunTerminalCommand": run_terminal_command,
     "FileRead": file_read,
     "FileCreate": file_create,
-    "ContentSearch": content_search,
-    "FileSearch": file_search,
     "FileEdit": file_edit,
     "FilePatch": file_patch,
     "GetSystemTime": get_system_time,

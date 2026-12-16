@@ -13,6 +13,7 @@ from system.models import ModelConfig, ModelKey, get_model_manager
 from utils import paths
 
 UNDERSTAND_IMAGE_TOOL_ID = "UnderstandImage"
+DEFAULT_UNDERSTAND_IMAGE_ENABLED = True
 
 
 def extra_tools_config_file() -> Path:
@@ -20,23 +21,16 @@ def extra_tools_config_file() -> Path:
 
 
 def _empty_config() -> dict[str, Any]:
-    return {
-        UNDERSTAND_IMAGE_TOOL_ID: {
-            "enabled": False,
-            "model": None,
-        }
-    }
+    return {UNDERSTAND_IMAGE_TOOL_ID: _normalize_tool_config({})}
 
 
 def _normalize_tool_config(raw: Any) -> dict[str, Any]:
     if not isinstance(raw, dict):
-        return {"enabled": False, "model": None}
+        raw = {}
     model = raw.get("model")
-    if not isinstance(model, dict):
-        model = None
     return {
-        "enabled": raw.get("enabled") is True,
-        "model": model,
+        "enabled": raw.get("enabled", DEFAULT_UNDERSTAND_IMAGE_ENABLED) is True,
+        "model": model if isinstance(model, dict) else None,
     }
 
 
@@ -73,7 +67,7 @@ def _legacy_image_understanding_from_model_config() -> dict[str, Any] | None:
         return _normalize_tool_config(image_understanding)
     model = data.get("image_understanding_model")
     if isinstance(model, dict):
-        return {"enabled": False, "model": model}
+        return _normalize_tool_config({"model": model})
     return None
 
 

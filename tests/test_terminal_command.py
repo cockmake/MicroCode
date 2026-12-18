@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 import pytest
 
+from system.tool_progress import tool_progress_scope
 from utils import common
 
 
@@ -358,3 +359,29 @@ def test_stop_cancel_listener_clears_response_cancel_signal():
             assert stream_cancel.is_cancelled() is False
     finally:
         stream_cancel.reset_cancel()
+
+
+def test_terminal_command_emits_incremental_progress_through_scope():
+    chunks = []
+    process = RunningFakeProcess()
+    calls = {"count": 0}
+
+    def communicate(timeout=None):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise subprocess.TimeoutExpired("command", timeout, output=b"first ")
+        return b"first second", b""
+
+    with patch.object(common, "_resolve_startup_terminal_type", return_value="pwsh"), \
+            patch.object(common, "_workdir"), \
+            patch.object(common, "check_permission", return_value=(True, "")), \
+            patch.object(common.subprocess, "Popen", return_value=process), \
+            patch.object(process, "communicate", side_effect=communicate), \
+            patch("system.stream_cancel.start_terminal_command"), \
+            patch("system.stream_cancel.stop_terminal_command"), \
+            patch("system.stream_cancel.is_terminal_cancelled", return_value=False):
+        with tool_progress_scope(chunks.append):
+            result = common.run_terminal_command("pytest -q")
+
+    assert chunks == ["first "]
+    assert result.endswith("first second")

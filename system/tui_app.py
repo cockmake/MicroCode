@@ -2760,7 +2760,7 @@ class MakeCodeTuiApp(App[None]):
                 conversation_title = ""
         display_title = f"MakeCode · {conversation_title}" if conversation_title else "MakeCode"
         self.title = display_title
-        set_terminal_title(display_title)
+        set_terminal_title(f"⏳ {display_title}" if self._agent_loop_active else display_title)
         title_widget = self.query_one("#top-title", Static)
         responsive_width = self._last_responsive_width or self.size.width
         title_widget.styles.max_width = (

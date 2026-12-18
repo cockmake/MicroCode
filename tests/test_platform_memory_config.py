@@ -765,9 +765,20 @@ def test_memory_config_modal_collects_memory_pre_recall_toggle():
     assert values["memory_recall_window_size"] == 3
 
 
-def test_window_attention_is_noop_on_non_windows():
-    with patch.object(window_attention.sys, "platform", "linux"):
+def test_window_attention_notifies_terminal_on_non_windows():
+    with patch.object(window_attention.sys, "platform", "linux"), \
+            patch.object(window_attention, "write_terminal_notification") as notify:
         window_attention.request_window_attention()
+
+    notify.assert_called_once_with("MakeCode", "需要你的操作")
+
+
+def test_turn_completed_notifies_terminal_on_non_windows():
+    with patch.object(window_attention.sys, "platform", "darwin"), \
+            patch.object(window_attention, "write_terminal_notification") as notify:
+        window_attention.notify_turn_completed()
+
+    notify.assert_called_once_with("MakeCode", "回合已完成")
 
 
 def test_launch_updater_rejects_unsupported_platform(tmp_path):
@@ -4470,17 +4481,13 @@ def test_estimate_tokens_skips_foreign_reasoning_for_anthropic_requests():
         anthropic_sourced,
     ]
 
-    openai_total = memory.estimate_tokens(messages, message_format="openai_chat")
-    anthropic_total = memory.estimate_tokens(messages, message_format="anthropic")
-
-    assert anthropic_total < openai_total
-    assert anthropic_total == memory.estimate_tokens(
-        [
-            {"role": "user", "content": "question"},
-            {"role": "assistant", "content": "answer"},
-            anthropic_sourced,
-        ],
-        message_format="anthropic",
+    openai_breakdown = memory.estimate_token_breakdown(messages, message_format="openai_chat")
+    anthropic_breakdown = memory.estimate_token_breakdown(messages, message_format="anthropic")
+    assert openai_breakdown["reasoning"] == memory.estimate_text_tokens(
+        "<reasoning>openai reasoning</reasoning>"
+    )
+    assert anthropic_breakdown["reasoning"] == memory.estimate_text_tokens(
+        "<reasoning>anthropic thinking</reasoning>"
     )
     responses_sourced = {
         "role": "assistant",
@@ -4488,17 +4495,12 @@ def test_estimate_tokens_skips_foreign_reasoning_for_anthropic_requests():
         "reasoning_content": "responses summary",
         "message_metadata": {"source_format": "openai_responses", "source_model": "gpt-test"},
     }
-    responses_total = memory.estimate_tokens(
+    responses_breakdown = memory.estimate_token_breakdown(
         [{"role": "user", "content": "question"}, openai_sourced, responses_sourced],
         message_format="openai_responses",
     )
-    assert responses_total == memory.estimate_tokens(
-        [
-            {"role": "user", "content": "question"},
-            {"role": "assistant", "content": "answer"},
-            responses_sourced,
-        ],
-        message_format="openai_responses",
+    assert responses_breakdown["reasoning"] == memory.estimate_text_tokens(
+        "<reasoning>responses summary</reasoning>"
     )
 
 
@@ -4803,7 +4805,7 @@ def test_openai_message_sanitizer_preserves_reasoning_content_and_strips_private
             "arguments": '{"path":"README.md"}',
         }],
         "content_blocks": [{"type": "text", "text": "answer"}],
-        "message_metadata": {"source_format": "anthropic", "native_blocks": []},
+        "message_metadata": {"source_format": "openai_chat", "native_blocks": []},
         "stop_reason": "tool_use",
         "usage": {"input_tokens": 1},
     }]
@@ -4823,6 +4825,94 @@ def test_openai_message_sanitizer_preserves_reasoning_content_and_strips_private
         "name": "Read",
         "content": "",
     }]
+
+
+def test_openai_message_sanitizer_skips_foreign_reasoning_content():
+    messages = [{
+        "role": "assistant",
+        "content": "answer",
+        "reasoning_content": "anthropic thinking",
+        "message_metadata": {"source_format": "anthropic", "native_blocks": []},
+    }]
+
+    assert sanitize_openai_messages(messages) == [{
+        "role": "assistant",
+        "content": "answer",
+    }]
+
+
+def test_estimate_tokens_counts_responses_reasoning_from_native_blocks():
+    messages = [
+        {"role": "user", "content": "question"},
+        {
+            "role": "assistant",
+            "content": "answer",
+            "reasoning_content": "stale",
+            "message_metadata": {
+                "source_format": "openai_responses",
+                "source_model": "test",
+                "native_blocks": [{
+                    "type": "reasoning",
+                    "id": "rs_1",
+                    "summary": [],
+                    "content": [{"type": "reasoning_text", "text": "native reasoning body"}],
+                }],
+            },
+        },
+    ]
+
+    responses = memory.estimate_token_breakdown(messages, message_format="openai_responses")
+    assert responses["reasoning"] == memory.estimate_text_tokens(
+        "<reasoning>native reasoning body</reasoning>"
+    )
+    for other_format in ("openai_chat", "anthropic"):
+        assert (
+            memory.estimate_token_breakdown(messages, message_format=other_format)["reasoning"]
+            == 0
+        )
+
+
+def test_estimate_tokens_reuses_reasoning_for_same_protocol_or_same_model():
+    messages = [
+        {"role": "user", "content": "question"},
+        {
+            "role": "assistant",
+            "content": "answer",
+            "reasoning_content": "anthropic thinking",
+            "message_metadata": {"source_format": "anthropic", "source_model": "claude-test"},
+        },
+        {
+            "role": "assistant",
+            "content": "answer",
+            "reasoning_content": "openai reasoning",
+            "message_metadata": {"source_format": "openai_chat", "source_model": "gpt-test"},
+        },
+    ]
+
+    anthropic = memory.estimate_token_breakdown(messages, message_format="anthropic")
+    assert anthropic["reasoning"] == memory.estimate_text_tokens(
+        "<reasoning>anthropic thinking</reasoning>"
+    )
+    chat = memory.estimate_token_breakdown(messages, message_format="openai_chat")
+    assert chat["reasoning"] == memory.estimate_text_tokens(
+        "<reasoning>openai reasoning</reasoning>"
+    )
+    # 不同协议但 source_model 与目标 MODEL_ID 相同时计入。
+    same_model_anthropic = memory.estimate_token_breakdown(
+        messages,
+        message_format="anthropic",
+        model="gpt-test",
+    )
+    assert same_model_anthropic["reasoning"] == memory.estimate_text_tokens(
+        "<reasoning>anthropic thinking</reasoning>\n\n"
+        "<reasoning>openai reasoning</reasoning>"
+    )
+    other_model_anthropic = memory.estimate_token_breakdown(
+        messages,
+        message_format="anthropic",
+        model="other-model",
+    )
+    assert other_model_anthropic["reasoning"] == anthropic["reasoning"]
 
 
 class _ClosableAsyncStream:
@@ -5620,6 +5710,27 @@ async def test_process_user_query_runs_agent_loop_for_title_detection():
 
     run_agent_loop.assert_awaited_once_with(history, recall_query="hello")
     generate_title.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_process_user_query_notifies_when_turn_completes():
+    command_handler = Mock()
+    command_handler.process_command = AsyncMock(return_value=CommandResult(
+        action=CommandAction.RUN_AGENT,
+        payload="hello",
+        skip_memory_recall=True,
+    ))
+    history = [{"role": "system", "content": "system"}]
+
+    with patch.object(main_module, "set_agent_loop_active"), \
+            patch.object(main_module, "_ensure_active_conversation"), \
+            patch.object(main_module, "agent_loop", new_callable=AsyncMock), \
+            patch.object(main_module, "notify_turn_completed") as notify, \
+            patch.object(main_module, "_apply_pending_title"), \
+            patch.object(main_module, "refresh_status"):
+        await main_module._process_user_query("hello", history, command_handler)
+
+    notify.assert_called_once_with()
 
 
 @pytest.mark.anyio
@@ -7375,7 +7486,7 @@ def test_runtime_info_displays_current_reasoning_effort():
             patch("utils.plan_mode.is_plan_mode", return_value=False):
         runtime_info = console_render.format_runtime_info()
 
-    assert "Model: main (example.com) · Effort: high" in runtime_info
+    assert "Model: main (example.com) · openai_chat · high" in runtime_info
     assert "HITL" not in runtime_info
     assert "Format:" not in runtime_info
 

@@ -1,3 +1,4 @@
+import codecs
 import contextlib
 import datetime
 import difflib
@@ -16,6 +17,7 @@ from typing import Any
 from pydantic import Field, field_validator, model_validator
 
 from init import STARTUP_TERMINAL_SOURCE, STARTUP_TERMINAL_TYPE, log_error_traceback
+from system.tool_progress import emit_tool_progress
 from system.ts_validator import validate_code
 from utils import paths
 from utils.file_access import GLOBAL_FILE_CONTROLLER
@@ -356,6 +358,22 @@ def run_terminal_command(command: str) -> str:
         cancelled = False
         stdout = b""
         stderr = b""
+        stdout_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        stderr_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        streamed_stdout = 0
+        streamed_stderr = 0
+
+        def _stream_progress(partial_stdout: bytes, partial_stderr: bytes) -> None:
+            nonlocal streamed_stdout, streamed_stderr
+            if len(partial_stdout) > streamed_stdout:
+                chunk = stdout_decoder.decode(partial_stdout[streamed_stdout:])
+                streamed_stdout = len(partial_stdout)
+                emit_tool_progress(chunk)
+            if len(partial_stderr) > streamed_stderr:
+                chunk = stderr_decoder.decode(partial_stderr[streamed_stderr:])
+                streamed_stderr = len(partial_stderr)
+                emit_tool_progress(chunk)
+
         while True:
             if is_terminal_cancelled():
                 cancelled = True
@@ -375,7 +393,8 @@ def run_terminal_command(command: str) -> str:
                     timeout=min(_TERMINAL_POLL_INTERVAL, remaining)
                 )
                 break
-            except subprocess.TimeoutExpired:
+            except subprocess.TimeoutExpired as exc:
+                _stream_progress(exc.output or b"", exc.stderr or b"")
                 if process.poll() is not None:
                     try:
                         stdout, stderr = process.communicate(

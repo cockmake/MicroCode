@@ -661,6 +661,103 @@ def test_openai_responses_never_replays_foreign_native_blocks():
     assert "encrypted_content" not in json.dumps(rebuilt)
 
 
+def test_protocol_switch_reuses_reasoning_for_same_protocol_or_same_model():
+    def assistant(source_format, source_model, reasoning_text, call_id):
+        if source_format == "anthropic":
+            native_blocks = [
+                {"type": "thinking", "thinking": reasoning_text},
+                {"type": "tool_use", "id": call_id, "name": "Read", "input": {"path": "a.py"}},
+            ]
+        elif source_format == "openai_responses":
+            native_blocks = [
+                {
+                    "type": "reasoning",
+                    "id": f"rs_{call_id}",
+                    "summary": [],
+                    "content": [{"type": "reasoning_text", "text": reasoning_text}],
+                },
+                {
+                    "type": "function_call",
+                    "call_id": call_id,
+                    "name": "Read",
+                    "arguments": '{"path": "a.py"}',
+                },
+            ]
+        else:
+            native_blocks = None
+        metadata = {"source_format": source_format, "source_model": source_model}
+        if native_blocks is not None:
+            metadata["native_blocks"] = native_blocks
+        return {
+            "role": "assistant",
+            "content": "answer",
+            "reasoning_content": reasoning_text,
+            "tool_calls": [{"id": call_id, "name": "Read", "arguments": '{"path": "a.py"}'}],
+            "message_metadata": metadata,
+        }
+
+    history = [
+        {"role": "system", "content": "system"},
+        {"role": "user", "content": "u0"},
+        assistant("anthropic", "model-a", "THINK_1", "c1"),
+        {"role": "tool", "tool_call_id": "c1", "name": "Read", "content": "r1"},
+        {"role": "user", "content": "u1"},
+        assistant("anthropic", "model-b", "THINK_2", "c2"),
+        {"role": "tool", "tool_call_id": "c2", "name": "Read", "content": "r2"},
+        {"role": "user", "content": "u2"},
+        assistant("openai_chat", "model-c", "THINK_3", "c3"),
+        {"role": "tool", "tool_call_id": "c3", "name": "Read", "content": "r3"},
+        {"role": "user", "content": "u3"},
+        assistant("openai_responses", "model-d", "THINK_4", "c4"),
+        {"role": "tool", "tool_call_id": "c4", "name": "Read", "content": "r4"},
+        {"role": "user", "content": "u4"},
+    ]
+
+    def anthropic_thinking(messages):
+        return [
+            block["thinking"]
+            for message in messages
+            if message["role"] == "assistant"
+            for block in message["content"]
+            if block.get("type") == "thinking"
+        ]
+
+    def chat_reasoning(messages):
+        return [
+            message["reasoning_content"]
+            for message in messages
+            if message.get("reasoning_content")
+        ]
+
+    def responses_reasoning(items):
+        return [
+            item["content"][0]["text"]
+            for item in items
+            if item.get("type") == "reasoning"
+        ]
+
+    _, anthropic_messages = build_anthropic_request_messages(history, model="model-x")
+    assert anthropic_thinking(anthropic_messages) == ["THINK_1", "THINK_2"]
+
+    chat_messages = sanitize_openai_messages(history, model="model-x")
+    assert chat_reasoning(chat_messages) == ["THINK_3"]
+
+    _, responses_items = build_openai_responses_request(history, model="model-x")
+    TypeAdapter(list[ResponseInputItemParam]).validate_python(responses_items)
+    assert responses_reasoning(responses_items) == ["THINK_4"]
+
+    # 不同协议但 source_model 与目标 MODEL_ID 相同时同样复用思维链内容。
+    _, anthropic_same_model = build_anthropic_request_messages(history, model="model-d")
+    assert anthropic_thinking(anthropic_same_model) == ["THINK_1", "THINK_2", "THINK_4"]
+
+    chat_same_model = sanitize_openai_messages(history, model="model-a")
+    assert chat_reasoning(chat_same_model) == ["THINK_1", "THINK_3"]
+
+    _, responses_same_model = build_openai_responses_request(history, model="model-c")
+    TypeAdapter(list[ResponseInputItemParam]).validate_python(responses_same_model)
+    assert responses_reasoning(responses_same_model) == ["THINK_3", "THINK_4"]
+
+
 def test_openai_responses_tool_conversion_flattens_namespaces_and_preserves_strict():
     tools = [
         {
@@ -1104,6 +1201,7 @@ def test_cross_model_rebuild_uses_normalized_content_blocks_when_legacy_fields_a
     assert anthropic_messages == [{
         "role": "assistant",
         "content": [
+            {"type": "thinking", "thinking": "reasoning summary"},
             {"type": "text", "text": "answer"},
             {
                 "type": "tool_use",
@@ -1119,7 +1217,6 @@ def test_cross_model_rebuild_uses_normalized_content_blocks_when_legacy_fields_a
     assert sanitize_openai_messages([message]) == [{
         "role": "assistant",
         "content": "answer",
-        "reasoning_content": "reasoning summary",
         "tool_calls": [{
             "id": "call_1",
             "type": "function",
@@ -1128,6 +1225,7 @@ def test_cross_model_rebuild_uses_normalized_content_blocks_when_legacy_fields_a
     }, {
         "role": "tool", "tool_call_id": "call_1", "name": "Read", "content": "",
     }]
+    assert "reasoning_content" not in sanitize_openai_messages([message])[0]
     _, responses_items = build_openai_responses_request([message])
     assert responses_items == [
         {
@@ -1679,6 +1777,69 @@ async def test_responses_refusal_is_visible_and_replayable(isolated_responses_ru
     assert result.assistant_message["content_blocks"][0]["text"] == "Cannot help."
     assert build_openai_responses_request([result.assistant_message])[1] == items
     assert sanitize_openai_messages([result.assistant_message])[0]["content"] == "Cannot help."
+
+
+def test_openai_responses_reasoning_text_prefers_summary_then_content():
+    from utils.llm_client import openai_responses_reasoning_text
+
+    assert openai_responses_reasoning_text({
+        "summary": [],
+        "content": [{"type": "reasoning_text", "text": "raw"}],
+    }) == "raw"
+    assert openai_responses_reasoning_text({
+        "summary": [{"type": "summary_text", "text": "summary"}],
+        "content": [{"type": "reasoning_text", "text": "raw"}],
+    }) == "summary"
+    assert openai_responses_reasoning_text({"summary": [], "content": []}) == ""
+
+
+@pytest.mark.anyio
+async def test_responses_reasoning_text_content_is_streamed_and_normalized(
+    isolated_responses_runtime,
+):
+    items = [
+        {
+            "id": "rs_content",
+            "type": "reasoning",
+            "summary": [],
+            "content": [{"type": "reasoning_text", "text": "deep reasoning"}],
+            "encrypted_content": "encrypted",
+        },
+        {
+            "id": "msg_1", "type": "message", "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": "answer", "annotations": []}],
+        },
+    ]
+    client, _ = responses_sdk_client([
+        {
+            "type": "response.reasoning_text.delta", "delta": "deep ",
+            "item_id": "rs_content", "content_index": 0, "output_index": 0,
+        },
+        {
+            "type": "response.reasoning_text.delta", "delta": "reasoning",
+            "item_id": "rs_content", "content_index": 0, "output_index": 0,
+        },
+        responses_terminal_event(items),
+    ])
+    try:
+        events = [event async for event in client.generate_stream([
+            {"role": "user", "content": "hi"},
+        ])]
+    finally:
+        await client.client.close()
+
+    assert [event for event in events if event["type"] == "reasoning"] == [
+        {"type": "reasoning", "content": "deep "},
+        {"type": "reasoning", "content": "reasoning"},
+    ]
+    result = events[-1]["result"]
+    assert result.reasoning == "deep reasoning"
+    assert result.assistant_message["reasoning_content"] == "deep reasoning"
+    assert result.assistant_message["content_blocks"][0] == {
+        "type": "reasoning",
+        "text": "deep reasoning",
+    }
 
 
 @pytest.mark.anyio
@@ -2551,9 +2712,11 @@ async def test_responses_persistence_and_compaction_preserve_phase(
     assert [(item["content"], item.get("phase")) for item in items if item.get("role") == "assistant"] == [
         ("reading", "commentary"), ("answer", "final_answer"), ("latest answer", None),
     ]
-    assert items[2]["type"] == "function_call"
-    assert items[4]["type"] == "function_call_output"
-    assert items[4]["call_id"] == items[2]["call_id"]
+    assert items[1]["type"] == "reasoning"
+    assert items[1]["content"] == [{"type": "reasoning_text", "text": "summary"}]
+    assert items[3]["type"] == "function_call"
+    assert items[5]["type"] == "function_call_output"
+    assert items[5]["call_id"] == items[3]["call_id"]
     assert "encrypted-test-state" not in json.dumps(items)
     assert not memory.compact_tool_outputs(loaded)
 

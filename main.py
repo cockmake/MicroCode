@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 from system import cli as cli_module
@@ -62,10 +63,12 @@ from system.console_render import (
     render_current_task_plan,
     render_current_workdir,
     render_tool_call_block,
+    render_tool_progress_tail,
     render_tool_result_block,
 )
-from system.models import get_model_manager
+from system.models import get_current_model_config, get_model_manager
 from system.stream_render import StreamRenderer
+from system.tool_progress import tool_progress_scope
 from system.tool_render import tool_result_status
 from system.ts_validator import init_ts_cache
 from system.tui_app import (
@@ -85,6 +88,7 @@ from system.tui_app import (
     set_temporary_query_enabled,
 )
 from system.updater import AUTO_UPDATE_SUPPORTED, check_update, launch_updater
+from system.window_attention import notify_turn_completed
 from tools.ask_user import ASK_USER_TOOL_MODELS, ASK_USER_TOOLS, ASK_USER_TOOLS_HANDLERS
 from tools.extra_tools import is_understand_image_enabled
 from tools.understand_image import (
@@ -104,6 +108,7 @@ from utils.llm_client import (
     close_async_llm_client,
     create_current_async_llm_client,
     format_tools_for_current_model,
+    normalize_usage_tokens,
 )
 from utils.mcp_manager import GLOBAL_MCP_MANAGER
 from utils.memory import (
@@ -656,6 +661,8 @@ async def _agent_loop_with_client(
             tool_name = resolve_tool_name(tc["name"])
             tool_id = tc["id"]
             tool_args = tc["arguments"]
+            post_tui(TuiRegion.STATUS, f"🛠️ {tool_name} 执行中…")
+            tool_started = time.perf_counter()
             post_tui(
                 TuiRegion.CONTENT,
                 collapsible_title=f"🛠️ Tool: {tool_name}",
@@ -668,6 +675,22 @@ async def _agent_loop_with_client(
             )
             tool_error = False
             output = ""
+            progress_text = ""
+
+            def _emit_tool_progress(chunk: str) -> None:
+                nonlocal progress_text
+                if not chunk:
+                    return
+                progress_text += chunk
+                post_tui(
+                    TuiRegion.CONTENT,
+                    render_tool_progress_tail(progress_text, chunk),
+                    tail=True,
+                )
+
+            async def _run_with_progress(handler, arguments):
+                with tool_progress_scope(_emit_tool_progress):
+                    return await _run_tool_handler(handler, arguments)
 
             try:
                 handler = current_handlers.get(tool_name)
@@ -696,7 +719,7 @@ async def _agent_loop_with_client(
                 elif not tool_error and is_plan_mode() and tool_name == "RunTerminalCommand":
                     cmd = arguments.get("command", "")
                     if is_plan_mode_command_allowed(cmd):
-                        output = await _run_tool_handler(handler, arguments)
+                        output = await _run_with_progress(handler, arguments)
                         tool_error = is_tool_error_output(output)
                     else:
                         tool_error = True
@@ -705,7 +728,7 @@ async def _agent_loop_with_client(
                             f"Only {', '.join(PLAN_MODE_ALLOWED_COMMANDS)} commands are permitted in Plan Mode."
                         )
                 elif not tool_error:
-                    output = await _run_tool_handler(handler, arguments)
+                    output = await _run_with_progress(handler, arguments)
                     tool_error = is_tool_error_output(output)
             except ToolArgumentValidationError as exc:
                 tool_error = True
@@ -717,6 +740,8 @@ async def _agent_loop_with_client(
                 )
                 output = f"Error executing {tool_name}: {e}."
 
+            if progress_text:
+                post_tui(TuiRegion.CONTENT, "", tail=True)
             tool_result = llm_client.format_tool_result(
                 tool_id,
                 tool_name,
@@ -737,6 +762,10 @@ async def _agent_loop_with_client(
                 collapsible_title=f"🛠️ Tool: {tool_name}",
                 collapsible_close=True,
                 collapsible_kind="tools",
+            )
+            post_tui(
+                TuiRegion.STATUS,
+                f"🛠️ {tool_name} 完成 {time.perf_counter() - tool_started:.2f}s",
             )
 
         if has_tool_call:
@@ -801,11 +830,12 @@ def _terminal_title_supported() -> bool:
     return bool(sys.stdout.isatty() or sys.stderr.isatty())
 
 
-def _update_terminal_title() -> None:
+def _update_terminal_title(*, running: bool = False) -> None:
     if not _terminal_title_supported():
         return
     title = _get_current_conversation_title()
-    set_terminal_title(f"MakeCode · {title}" if title else "MakeCode")
+    base = f"MakeCode · {title}" if title else "MakeCode"
+    set_terminal_title(f"⏳ {base}" if running else base)
 
 
 def _refresh_workspace_state() -> None:
@@ -1058,11 +1088,12 @@ def _get_previous_assistant_content(history: list) -> str:
 
 
 async def _process_user_query(query: str, history: list, command_handler: CommandHandler) -> str | None:
-    global _pending_title, _PENDING_UPDATE_EXE_PATH
+    global _pending_title, _PENDING_UPDATE_EXE_PATH, _last_query_ran_agent
 
     query = query.strip()
     if not query:
         return None
+    _last_query_ran_agent = False
 
     command_result = await command_handler.process_command(
         query=query,
@@ -1085,6 +1116,8 @@ async def _process_user_query(query: str, history: list, command_handler: Comman
         original_query = command_result.original_query
         try:
             set_agent_loop_active(True)
+            if cli_module.SIMPLE_MODE:
+                _update_terminal_title(running=True)
             _ensure_active_conversation()
             skip_memory_recall = command_result.skip_memory_recall or not get_memory_pre_recall()
             if skip_memory_recall:
@@ -1115,11 +1148,15 @@ async def _process_user_query(query: str, history: list, command_handler: Comman
                 agent_kwargs["skip_compaction"] = True
             if not skip_memory_recall:
                 agent_kwargs["recall_query"] = remove_image_placeholders(original_query or user_query)
+            _last_query_ran_agent = True
             await agent_loop(history, **agent_kwargs)
         except RuntimeError as exc:
             console.print(f"[bold yellow]⚠️ {escape(str(exc))}[/bold yellow]")
         finally:
             set_agent_loop_active(False)
+            if cli_module.SIMPLE_MODE:
+                _update_terminal_title()
+        notify_turn_completed()
         _apply_pending_title()
         refresh_status()
         return None
@@ -1147,6 +1184,88 @@ def _model_setup_needed() -> bool:
     """启动时尚未配置任何模型，需要引导用户添加。"""
     model_manager = get_model_manager()
     return model_manager is not None and not model_manager.is_configured()
+
+
+_SIMPLE_STATUS_TICK_INTERVAL = 5.0
+_last_query_ran_agent = False
+
+
+def _format_token_count(value: int) -> str:
+    if value >= 1000:
+        return f"{value / 1000:.1f}k"
+    return str(value)
+
+
+def _simple_status_ticker(started: float, stop_event: threading.Event) -> None:
+    while not stop_event.wait(_SIMPLE_STATUS_TICK_INTERVAL):
+        elapsed = int(time.perf_counter() - started)
+        post_tui(TuiRegion.STATUS, f"⏳ 运行中… {elapsed}s")
+
+
+def _render_simple_turn_summary(
+        history: list,
+        start_index: int,
+        elapsed: float,
+) -> None:
+    totals = {
+        "input_tokens": 0,
+        "cached_tokens": 0,
+        "output_tokens": 0,
+    }
+    saw_usage = False
+    for message in history[start_index:]:
+        if message.get("role") != "assistant":
+            continue
+        raw_usage = message.get("usage")
+        if not isinstance(raw_usage, dict):
+            continue
+        normalized = normalize_usage_tokens(raw_usage)
+        if not normalized:
+            continue
+        saw_usage = True
+        for key in totals:
+            totals[key] += normalized.get(key, 0)
+    parts = [f"✓ {elapsed:.1f}s"]
+    if saw_usage and totals["input_tokens"] > 0:
+        input_part = f"输入 {_format_token_count(totals['input_tokens'])}"
+        if totals["cached_tokens"] > 0:
+            cache_percent = round(
+                totals["cached_tokens"] / totals["input_tokens"] * 100
+            )
+            input_part += (
+                f" (缓存 {_format_token_count(totals['cached_tokens'])}, "
+                f"{cache_percent}%)"
+            )
+        parts.append(input_part)
+        parts.append(f"输出 {_format_token_count(totals['output_tokens'])}")
+    try:
+        breakdown = estimate_token_breakdown(
+            history,
+            tools_definition=get_current_tools_definition(),
+        )
+        context_total = sum(int(value) for value in breakdown.values())
+        context_limit = get_context_token_limit()
+    except Exception:
+        context_total = 0
+        context_limit = 0
+    if context_limit > 0:
+        usage_percent = context_total / context_limit * 100
+        parts.append(
+            f"上下文 {usage_percent:.1f}% "
+            f"({_format_token_count(context_total)}/"
+            f"{_format_token_count(context_limit)})"
+        )
+    current_model = get_current_model_config()
+    if current_model is not None:
+        parts.append(
+            f"模型 {current_model.model_id}"
+            f" · 协议 {current_model.message_format}"
+            f" · {current_model.get_display_name()}"
+        )
+    post_tui(
+        TuiRegion.CONTENT,
+        f"[#aaaaaa]{escape(' · '.join(parts))}[/#aaaaaa]",
+    )
 
 
 def _run_simple_main(
@@ -1254,6 +1373,14 @@ def _run_simple_main(
         if query != "/flush":
             post_tui(TuiRegion.CONTENT, "[#3f3f46]─[/#3f3f46]")
             post_tui(TuiRegion.CONTENT, render_content_user_message(query))
+        turn_started = time.perf_counter()
+        history_start = len(history)
+        stop_status_ticker = threading.Event()
+        threading.Thread(
+            target=_simple_status_ticker,
+            args=(turn_started, stop_status_ticker),
+            daemon=True,
+        ).start()
         try:
             # prompt_toolkit 或第三方组件可能改写 SIGINT；进入 Agent 前恢复取消处理器。
             _install_sigint_handler()
@@ -1265,7 +1392,15 @@ def _run_simple_main(
             post_tui(TuiRegion.CONTENT, "[yellow]⚠️ 已取消当前响应[/yellow]")
             _update_terminal_title()
             continue
+        finally:
+            stop_status_ticker.set()
         _update_terminal_title()
+        if _last_query_ran_agent:
+            _render_simple_turn_summary(
+                history,
+                history_start,
+                time.perf_counter() - turn_started,
+            )
         if result == "exit":
             break
 

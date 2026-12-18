@@ -18,6 +18,7 @@ from rich.text import Span, Text
 from rich.theme import Theme
 
 from init import STARTUP_TERMINAL_SOURCE, STARTUP_TERMINAL_TYPE
+from system.tool_progress import ToolProgressText
 from system.tool_render import (
     format_tool_arguments,
     format_tool_call_block,
@@ -377,6 +378,24 @@ def render_tool_result_block(
     )
 
 
+_TOOL_PROGRESS_TAIL_LINES = 8
+_TOOL_PROGRESS_TAIL_CHARS = 2000
+
+
+def render_tool_progress_tail(text: str, delta_text: str) -> ToolProgressText:
+    """Build the live tool-output tail payload for TUI rendering and simple streaming."""
+    lines = text.splitlines()
+    tail = "\n".join(lines[-_TOOL_PROGRESS_TAIL_LINES:])[-_TOOL_PROGRESS_TAIL_CHARS:]
+    decoded = _terminal_output_text(tail, style="dim")
+    delta = _terminal_output_text(delta_text).plain
+    return ToolProgressText(
+        decoded.plain,
+        delta=delta,
+        spans=decoded.spans,
+        style=decoded.style,
+    )
+
+
 def _render_tool_call(
         name: str,
         arguments: Any,
@@ -455,7 +474,9 @@ def format_runtime_info(tokens: int | None = None, threshold: int = 80000) -> st
         domain_parts = current_model.get_display_name().split(".")
         status_domain = ".".join(domain_parts[-3:])
         model_text = (
-            f"{current_model.model_id} ({status_domain}) · Effort: {current_model.reasoning_effort}"
+            f"{current_model.model_id} ({status_domain})"
+            f" · {current_model.message_format}"
+            f" · {current_model.reasoning_effort}"
         )
     else:
         model_text = "未选择"

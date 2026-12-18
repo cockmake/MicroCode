@@ -38,6 +38,8 @@ from utils import paths, text_tokens
 from utils.llm_client import (
     close_async_llm_client,
     create_memory_management_llm_client,
+    message_reasoning_text,
+    reasoning_replay_allowed,
     strip_native_message_payloads,
 )
 from utils.memory_catalog import MemoryStore, sort_memory_records
@@ -1167,20 +1169,18 @@ def _token_value_text(value: object) -> str:
     return str(value)
 
 
-def _token_reasoning_text(message: dict, message_format: str | None = None) -> str:
-    if message_format in {"anthropic", "openai_responses"}:
-        metadata = message.get("message_metadata")
-        # 这些协议只回放本协议产出的 reasoning/thinking，外来 reasoning 不会被发送。
-        if not isinstance(metadata, dict) or metadata.get("source_format") != message_format:
-            return ""
-    reasoning = message.get("reasoning_content")
-    if isinstance(reasoning, str) and reasoning:
-        return reasoning
-    return "".join(
-        block.get("text", "")
-        for block in message.get("content_blocks") or []
-        if isinstance(block, dict) and block.get("type") == "reasoning"
-    )
+def _token_reasoning_text(
+    message: dict,
+    message_format: str | None = None,
+    source_message: dict | None = None,
+    model: str | None = None,
+) -> str:
+    source = source_message or message
+    # 与三种协议的请求组装保持一致：同协议（不论模型）或跨协议同 MODEL_ID
+    # 时复用思维链文本，并计入上下文。
+    if not reasoning_replay_allowed(source, message_format, model):
+        return ""
+    return message_reasoning_text(source)
 
 
 def _token_tool_call_text(name: str, arguments: object) -> str:
@@ -1194,11 +1194,14 @@ def _build_token_estimation_sections(
     messages: list,
     tools_definition: list | None = None,
     message_format: str | None = None,
+    model: str | None = None,
 ) -> dict[str, str]:
     if message_format is None:
         # 未显式指定时按当前模型协议估算，保证与实际请求内容一致。
         current_model = get_current_model_config()
         message_format = current_model.message_format if current_model is not None else None
+        if model is None and current_model is not None:
+            model = getattr(current_model, "model_id", None)
     projected_messages = text_only_messages(
         strip_native_message_payloads(messages)
     )
@@ -1209,7 +1212,7 @@ def _build_token_estimation_sections(
         "assistant": [],
         "tool": [],
     }
-    for message in projected_messages:
+    for index, message in enumerate(projected_messages):
         role = message.get("role")
         if role == "system":
             text = _compaction_message_text(message)
@@ -1222,7 +1225,12 @@ def _build_token_estimation_sections(
                 sections["user"].append(f"<user>{text}</user>")
             continue
         if role == "assistant":
-            reasoning = _token_reasoning_text(message, message_format)
+            reasoning = _token_reasoning_text(
+                message,
+                message_format,
+                messages[index] if index < len(messages) else None,
+                model,
+            )
             if reasoning:
                 sections["reasoning"].append(f"<reasoning>{reasoning}</reasoning>")
             text = _compaction_message_text(message)
@@ -1263,18 +1271,24 @@ def estimate_token_breakdown(
     messages: list,
     tools_definition: list | None = None,
     message_format: str | None = None,
+    model: str | None = None,
 ) -> dict[str, int]:
     return {
         key: estimate_text_tokens(value)
         for key, value in _build_token_estimation_sections(
-            messages, tools_definition, message_format
+            messages, tools_definition, message_format, model
         ).items()
     }
 
 
-def estimate_tokens(messages: list, tools_definition: list | None = None, message_format: str | None = None):
+def estimate_tokens(
+    messages: list,
+    tools_definition: list | None = None,
+    message_format: str | None = None,
+    model: str | None = None,
+):
     return sum(
-        estimate_token_breakdown(messages, tools_definition, message_format).values()
+        estimate_token_breakdown(messages, tools_definition, message_format, model).values()
     )
 
 

@@ -72,6 +72,7 @@ files = [
     "system/simple_terminal.py",
     "system/stream_cancel.py",
     "system/stream_render.py",
+    "system/tool_progress.py",
     "system/tool_render.py",
     "system/tui_types.py",
     "system/window_attention.py",

@@ -55,3 +55,16 @@ def isolate_project_instructions(monkeypatch):
 
     monkeypatch.setattr(main_module, "inject_project_instructions", lambda *args, **kwargs: None)
     yield
+
+
+@pytest.fixture(autouse=True)
+def isolate_terminal_notifications(monkeypatch):
+    """避免测试向真实终端写入响铃 / OSC 通知序列。"""
+    from system import window_attention
+
+    monkeypatch.setattr(
+        window_attention,
+        "write_terminal_notification",
+        lambda *args, **kwargs: False,
+    )
+    yield

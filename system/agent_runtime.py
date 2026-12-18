@@ -12,6 +12,7 @@ import contextlib
 import html
 import inspect
 import logging
+import threading
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
@@ -24,6 +25,7 @@ from system.stream_cancel import (
     register_response_task,
     unregister_response_task,
 )
+from system.tool_progress import tool_progress_scope
 from system.tool_registry import ToolRegistry
 from utils import paths
 from utils import tasks as tasks_module
@@ -36,6 +38,7 @@ from utils.conversations import (
 from utils.llm_client import (
     close_async_llm_client,
     create_current_async_llm_client,
+    normalize_usage_tokens,
 )
 from utils.mcp_manager import GLOBAL_MCP_MANAGER
 from utils.memory import (
@@ -69,6 +72,15 @@ from utils.tool_validation import (
 logger = logging.getLogger(__name__)
 
 _INJECTION_QUEUE_MAXSIZE = 100
+_HEARTBEAT_INTERVAL = 15.0
+_TOOL_PROGRESS_INTERVAL = 0.1
+_TASK_MUTATION_TOOLS = frozenset({
+    "CreateTasks",
+    "UpdateTasksContent",
+    "UpdateTasksStatus",
+    "UpdateTasksDependencies",
+    "DeleteAllTasks",
+})
 _NOTIFICATION_VERSION = 1
 _NOTIFICATION_INTENTS = frozenset({"decision", "todo", "fyi"})
 _NOTIFICATION_INSTRUCTION = (
@@ -304,6 +316,12 @@ class AgentRuntime:
             maxsize=_INJECTION_QUEUE_MAXSIZE
         )
         self._turn_injected_ids: set[str] = set()
+        self._event_seq = 0
+        self._turn_counter = 0
+        self._current_turn_id: str | None = None
+        self._turn_started_at: float | None = None
+        self._last_heartbeat_at: float | None = None
+        self._emit_lock = threading.RLock()
 
     def restore(self, snapshot: ConversationSnapshot) -> None:
         self.store.activate(snapshot)
@@ -316,6 +334,11 @@ class AgentRuntime:
         self.messages = []
         self._definitions = []
         self._turn_active = False
+        self._event_seq = 0
+        self._turn_counter = 0
+        self._current_turn_id = None
+        self._turn_started_at = None
+        self._last_heartbeat_at = None
 
     def messages_snapshot(self) -> list[dict[str, Any]]:
         return list(self.messages)
@@ -327,10 +350,113 @@ class AgentRuntime:
         return self._turn_active
 
     def _emit(self, event: dict[str, Any]) -> None:
-        if self.event_handler is None:
+        with self._emit_lock:
+            self._event_seq += 1
+            if self.event_handler is None:
+                return
+            with contextlib.suppress(Exception):
+                self.event_handler(event)
+
+    def _emit_new_event(self, event_type: str, **fields: Any) -> None:
+        with self._emit_lock:
+            payload: dict[str, Any] = {"type": event_type, **fields}
+            payload["seq"] = self._event_seq + 1
+            payload["ts"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            if self._current_turn_id is not None:
+                payload["turn_id"] = self._current_turn_id
+            self._emit(payload)
+
+    def _maybe_emit_heartbeat(
+        self,
+        phase: str,
+        *,
+        tool_name: str | None = None,
+    ) -> None:
+        """Emit a throttled heartbeat at genuine progress points only.
+
+        Called when model tokens arrive, a model request finishes, tool output
+        arrives or a tool finishes. It is never driven by idle timers, so a
+        stuck tool cannot keep external idle timeouts alive.
+        """
+        with self._emit_lock:
+            now = time.perf_counter()
+            if (
+                self._last_heartbeat_at is not None
+                and now - self._last_heartbeat_at < _HEARTBEAT_INTERVAL
+            ):
+                return
+            self._last_heartbeat_at = now
+            started = (
+                self._turn_started_at if self._turn_started_at is not None else now
+            )
+            self._emit_new_event(
+                "heartbeat",
+                phase=phase,
+                tool_name=tool_name,
+                elapsed_ms=int((now - started) * 1000),
+                busy=bool(self._turn_active),
+            )
+
+    def _tool_progress_emitter(
+        self,
+        tool_use_id: str,
+        tool_name: str,
+    ) -> tuple[Callable[[str], None], Callable[[], None]]:
+        lock = threading.Lock()
+        pending: list[str] = []
+        state: dict[str, float | None] = {"last_emit": None}
+
+        def flush(force: bool = False) -> None:
+            with lock:
+                if not pending:
+                    return
+                now = time.perf_counter()
+                last_emit = state["last_emit"]
+                if (
+                    not force
+                    and last_emit is not None
+                    and now - last_emit < _TOOL_PROGRESS_INTERVAL
+                ):
+                    return
+                text = "".join(pending)
+                pending.clear()
+                state["last_emit"] = now
+            self._emit_new_event(
+                "tool_progress",
+                tool_use_id=tool_use_id,
+                name=tool_name,
+                output_delta=text,
+            )
+            self._maybe_emit_heartbeat("tool_progress", tool_name=tool_name)
+
+        def callback(chunk: str) -> None:
+            if not chunk:
+                return
+            with lock:
+                pending.append(chunk)
+            flush()
+
+        return callback, lambda: flush(force=True)
+
+    def _emit_task_update(self) -> None:
+        try:
+            table = tasks_module.TASK_MANAGER.get_task_table()
+        except Exception:
             return
-        with contextlib.suppress(Exception):
-            self.event_handler(event)
+        rows = table.get("rows", []) if isinstance(table, dict) else []
+        tasks: list[dict[str, Any]] = []
+        for row in rows:
+            if not isinstance(row, dict) or "id" not in row:
+                continue
+            tasks.append(
+                {
+                    "task_id": row["id"],
+                    "subject": row.get("subject", ""),
+                    "status": row.get("status", ""),
+                    "depend_on": list(row.get("depend_on") or []),
+                }
+            )
+        self._emit_new_event("task_update", tasks=tasks)
 
     def _runtime_metadata(self) -> dict[str, Any]:
         try:
@@ -396,45 +522,32 @@ class AgentRuntime:
 
     @staticmethod
     def _normalize_usage(usage: Any) -> dict[str, int]:
-        if not isinstance(usage, dict):
-            return {}
-        cached_tokens = None
-        for key in ("input_tokens_details", "prompt_tokens_details"):
-            details = usage.get(key)
-            if isinstance(details, dict) and details.get("cached_tokens") is not None:
-                cached_tokens = details.get("cached_tokens")
-                break
-        if cached_tokens is None:
-            cached_tokens = usage.get("cache_read_input_tokens")
-        input_tokens = usage.get("input_tokens")
-        if input_tokens is None:
-            input_tokens = usage.get("prompt_tokens")
-        output_tokens = usage.get("output_tokens")
-        if output_tokens is None:
-            output_tokens = usage.get("completion_tokens")
-        creation_tokens = int(usage.get("cache_creation_input_tokens") or 0)
-        cached_tokens = int(cached_tokens or 0)
-        # Anthropic reports only uncached input in ``input_tokens`` while
-        # OpenAI reports the whole prompt. Normalize both to total prompt tokens
-        # so cache hit ratios are comparable across protocols.
-        if "cache_read_input_tokens" in usage or "cache_creation_input_tokens" in usage:
-            total_input_tokens = int(input_tokens or 0) + cached_tokens + creation_tokens
-        else:
-            total_input_tokens = int(input_tokens or 0)
-        return {
-            "input_tokens": total_input_tokens,
-            "cached_tokens": cached_tokens,
-            "cache_creation_tokens": creation_tokens,
-            "uncached_input_tokens": max(
-                total_input_tokens - cached_tokens - creation_tokens,
-                0,
-            ),
-            "output_tokens": int(output_tokens or 0),
-        }
+        return normalize_usage_tokens(usage)
 
     def _accumulate_usage(self, usage: Any) -> None:
         for key, value in self._normalize_usage(usage).items():
             self._turn_usage[key] = self._turn_usage.get(key, 0) + value
+
+    def _emit_usage_event(
+        self,
+        request_usage: dict[str, int],
+        definitions: list[dict[str, Any]],
+    ) -> None:
+        context_limit = get_context_token_limit()
+        context_total = estimate_tokens(self.messages, tools_definition=definitions)
+        usage_percent = (
+            round(context_total / context_limit * 100, 1) if context_limit else 0.0
+        )
+        self._emit_new_event(
+            "usage",
+            usage=dict(request_usage),
+            cumulative=dict(self._turn_usage),
+            context={
+                "total": context_total,
+                "threshold": context_limit,
+                "usage_percent": usage_percent,
+            },
+        )
 
     def _prepare_messages(self, definitions: list[dict[str, Any]]) -> None:
         system_message = {"role": "system", "content": self._system_prompt()}
@@ -655,6 +768,7 @@ class AgentRuntime:
             response_text = ""
             tool_calls: list[dict[str, Any]] = []
             raw_message = None
+            request_usage: dict[str, int] | None = None
             async for event in client.generate_stream(self.messages, definitions):
                 if is_cancelled():
                     return response_text, True
@@ -663,14 +777,20 @@ class AgentRuntime:
                     chunk = event["content"]
                     response_text += chunk
                     self._emit({"type": "text_delta", "text": chunk})
+                    self._maybe_emit_heartbeat("model_stream")
                 elif event_type == "reasoning":
-                    self._emit({"type": "reasoning_delta", "text": event["content"]})
+                    self._emit_new_event("reasoning_delta", text=event["content"])
+                    self._maybe_emit_heartbeat("model_stream")
                 elif event_type == "done":
                     result = event["result"]
-                    self._accumulate_usage(getattr(result, "usage", None))
+                    usage_raw = getattr(result, "usage", None)
+                    if isinstance(usage_raw, dict):
+                        request_usage = self._normalize_usage(usage_raw)
+                    self._accumulate_usage(usage_raw)
                     response_text = result.text or response_text
                     tool_calls = result.tool_calls
                     raw_message = result.assistant_message
+                    self._maybe_emit_heartbeat("model_request")
                     break
             if raw_message is None:
                 return response_text, False
@@ -683,6 +803,8 @@ class AgentRuntime:
                     "tool_calls": tool_calls,
                 }
             )
+            if request_usage is not None:
+                self._emit_usage_event(request_usage, definitions)
             self._save()
             if not tool_calls:
                 return response_text, False
@@ -698,6 +820,17 @@ class AgentRuntime:
                         "input": tool_args,
                     }
                 )
+                self._emit_new_event(
+                    "tool_status",
+                    tool_use_id=tool_id,
+                    name=tool_name,
+                    status="start",
+                )
+                tool_started = time.perf_counter()
+                progress_callback, flush_progress = self._tool_progress_emitter(
+                    tool_id,
+                    tool_name,
+                )
                 try:
                     if tool_name in self._tool_models:
                         arguments = validate_builtin_tool_arguments(
@@ -707,15 +840,17 @@ class AgentRuntime:
                         )
                     else:
                         arguments = parse_tool_arguments(tool_name, tool_args)
-                    output, tool_error = await self._execute_tool(
-                        tool_name,
-                        arguments,
-                        plan_mode=self.plan_mode or is_plan_mode(),
-                    )
+                    with tool_progress_scope(progress_callback):
+                        output, tool_error = await self._execute_tool(
+                            tool_name,
+                            arguments,
+                            plan_mode=self.plan_mode or is_plan_mode(),
+                        )
                 except ToolArgumentValidationError as exc:
                     output, tool_error = str(exc), True
                 except Exception as exc:
                     output, tool_error = f"Error executing {tool_name}: {exc}.", True
+                flush_progress()
                 tool_result = client.format_tool_result(tool_id, tool_name, output)
                 if tool_error:
                     tool_result["is_error"] = True
@@ -733,6 +868,16 @@ class AgentRuntime:
                         "is_error": tool_error,
                     }
                 )
+                self._emit_new_event(
+                    "tool_status",
+                    tool_use_id=tool_id,
+                    name=tool_name,
+                    status="error" if tool_error else "completed",
+                    elapsed_ms=int((time.perf_counter() - tool_started) * 1000),
+                )
+                self._maybe_emit_heartbeat("tool_completed", tool_name=tool_name)
+                if tool_name in _TASK_MUTATION_TOOLS and not tool_error:
+                    self._emit_task_update()
                 self._save()
 
     def enqueue_injection(
@@ -873,6 +1018,10 @@ class AgentRuntime:
         self._turn_active = True
         try:
             self._activate_workspace()
+            self._turn_counter += 1
+            self._current_turn_id = f"turn_{self._turn_counter}"
+            self._turn_started_at = time.perf_counter()
+            self._last_heartbeat_at = self._turn_started_at
             if skill_name is None:
                 recall_query = query
                 self.messages.append({"role": "user", "content": query})

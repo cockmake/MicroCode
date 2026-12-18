@@ -367,7 +367,7 @@ MakeCode 采用 **Textual** 构建的多面板 TUI，将智能体输出路由到
 - **Task**：任务看板专用面板，实时展示 TaskManager 状态、Runnable Frontier 与执行进度。
 - **Background**：后台活动区，用于展示长期记忆召回/写入、后台检查等不需打断主对话的事件。
 - **Sub-Agent**：子智能体控制台输出，默认开启，可通过 `/sub-agent-console` 切换。
-- **Status / RuntimeInfo**：顶部状态栏，展示当前模式（Plan/Act）、模型、Token 使用量等运行时指标；任一 LLM 请求进行中时显示 `Client: REQUESTING · xx s`，实际发生 SDK 重试时追加 `RETRY n/5` 并将耗时重置为当前这次请求，全部请求结束后自动清除耗时与标识。运行栏不再显示 `Agent: RUNNING`，智能体活动状态仍用于输入区显隐等交互控制。
+- **Status / RuntimeInfo**：顶部状态栏，展示当前模式（Plan/Act）、模型、协议（message format）、端点域名、Token 使用量等运行时指标；任一 LLM 请求进行中时显示 `Client: REQUESTING · xx s`，实际发生 SDK 重试时追加 `RETRY n/5` 并将耗时重置为当前这次请求，全部请求结束后自动清除耗时与标识。运行栏不再显示 `Agent: RUNNING`，智能体活动状态仍用于输入区显隐等交互控制。
 
 面板布局比例可通过 `/layout` 命令定制，配置保存到安装目录下的 `.makecode/layout_config.json`。为延续旧配置设计上保留 `reasoning` 键名的兼容读取，迁移后统一使用 `task` 键。
 
@@ -377,6 +377,7 @@ MakeCode 采用 **Textual** 构建的多面板 TUI，将智能体输出路由到
 - **智能截断策略**：当控制台输出过长时，保留开头 50 行 + 结尾 250 行，避免丢失关键信息
 - **两阶段流式渲染**：独立 `stream_render.py` 模块，Reasoning 思考过程采用原生 append 模式配合 dim 样式（极致性能无闪烁），Text 正文采用带节流（Throttle）的 Live + Markdown 实时渲染，支持代码块接力渲染
 - **终端类型适配**：自动检测并适配不同终端环境（Rich / tqdm / 纯终端）
+- **完成提醒与终端标题状态**：回合结束时发出终端响铃与 OSC 9 / OSC 777 通知，AskUser 与子代理确认等需要用户操作的场景同样提醒（Windows 使用任务栏闪烁）；运行期间终端标题带 `⏳` 前缀，结束后恢复会话标题
 
 #### Sub-Agent 控制台输出控制
 
@@ -596,7 +597,8 @@ makecode -p --input-format stream-json --output-format stream-json --workdir /wo
 - **统一异步流式接口**：主智能体、子智能体、标题、摘要、长期记忆管理和记忆召回均通过 `generate_stream()` 返回统一事件与 `LLMResult`；OpenAI Chat 与 Responses 使用官方 `AsyncOpenAI`，Anthropic Messages 使用官方 `AsyncAnthropic`。
 - **三协议历史重建**：conversation 保存 OpenAI 风格的规范化消息超集，而不是 provider 请求体；任务计划、Sub-Agent history 和 trace 均不进入 provider messages。发起请求时按模型的 `message_format` 重建 OpenAI Chat 消息、OpenAI Responses items 或 Anthropic content blocks，并仅在来源格式兼容时回放原生 blocks。
 - **前缀缓存**：OpenAI Chat / Responses 使用稳定的 `prompt_cache_key`（按消息格式隔离）；Anthropic 请求同时设置顶层和 system text block 的 ephemeral `cache_control`。工具定义按名称确定性排序，并在单次主/子智能体运行开始时固定 MCP 工具与 handler 原子快照，使 `tools → system/instructions → messages/input` 前缀保持稳定。Responses 请求固定 `store: false`，通过完整回放同源 `native_blocks` 延续 reasoning 与 tool 上下文。
-- **回放与缓存边界**：同源 Responses 回放保留完整 output items；压缩使原生快照失效后，仍按规范化块保留文本、工具调用顺序及 assistant `phase`。跨协议仅投影目标协议支持的字段，不伪造或转发其他协议的私有推理载荷。前缀稳定是缓存复用的必要条件，不保证服务端命中；切换协议、模型、工具、system/effort 或压缩历史都可能改变前缀。Responses 的失败、截断和缺少完成事件会明确报错，不执行未完成的工具调用。
+- **回放与缓存边界**：同源 Responses 回放保留完整 output items；压缩使原生快照失效后，仍按规范化块保留文本、工具调用顺序及 assistant `phase`。跨协议仅投影目标协议支持的字段，不伪造或转发签名、加密内容等私有推理载荷；可见思维链文本按下方「推理回放与上下文估算」规则处理。前缀稳定是缓存复用的必要条件，不保证服务端命中；切换协议、模型、工具、system/effort 或压缩历史都可能改变前缀。Responses 的失败、截断和缺少完成事件会明确报错，不执行未完成的工具调用。
+- **推理回放与上下文估算**：切换模型或协议时按两种规则复用思维链——同协议（不论模型）或跨协议但 `source_model` 与目标模型 ID 相同；跨协议复用时内容不变，写入目标协议对应的思考字段（OpenAI Chat 的 `reasoning_content`、OpenAI Responses 的 reasoning item、Anthropic 的 `thinking` 块），其余外来 reasoning 不回放也不计入上下文；上下文估算采用同一规则。Responses reasoning 兼容 `summary` 摘要与 `content` 中的 `reasoning_text`。
 - **超时与重试**：请求总超时为 120 秒，连接超时为 10 秒；SDK 最多重试 5 次。请求进行中时运行栏显示 `Client: REQUESTING · xx s`，实际发生重试时追加 `RETRY n/5` 并将耗时重置为当前这次请求。
 - **请求状态生命周期**：所有 LLM 请求在实际网络调用前增加线程安全计数；成功、异常、超时或流式取消均在 `finally` 中清理，最后一个并发请求结束后取消标识。并发请求的重试状态按请求独立追踪。
 - **取消与 `pause_turn`**：取消会丢弃部分 assistant 输出，不执行工具，也不会为首次请求保存 conversation 或生成标题；主循环和标题、摘要、记忆、召回、子智能体报告等二级路径按各自上限有界续接 `pause_turn`。
@@ -653,7 +655,7 @@ Agent/
 │  ├─ tui_types.py          # TUI 类型与面板柚枚（TuiRegion、布局默认比例等）
 │  ├─ models.py             # 模型管理模块（配置持久化、收藏管理）
 │  ├─ updater.py            # 自动更新模块（版本检查、下载、校验与升级启动）
-│  ├─ window_attention.py   # Windows 任务栏闪烁提醒（AskUser 等场景）
+│  ├─ window_attention.py   # 跨平台注意力提醒（Windows 任务栏闪烁；macOS/Linux 终端响铃与 OSC 9/777 通知）
 │  └─ ts_validator.py       # Tree-sitter 语法验证模块
 ├─ skills/
 │  ├─ claude-api/
@@ -936,7 +938,7 @@ MakeCode.exe --mcp-add fs -- npx -y @modelcontextprotocol/server-filesystem .
 
 `--models-list`、`--mcp-list`、`--skills-list`、`--memory-list`、`--session-json` 和 `--check-update` 都是只读命令，不创建模型客户端、不连接 MCP，也不启动 TUI。`--session-json` 接受 `conv_...`、32 位十六进制或标准 UUID。`--mcp-add` 只修改配置并将新服务保持为禁用状态，不连接服务。`--update` 复用 TUI `/update` 的 HTTPS 下载、size/SHA256 校验与事务替换流程；默认必须在终端确认，非交互环境需显式传入 `-y`/`--yes`。它支持冻结版 Windows X64、Linux X64、Linux ARM64 和 macOS ARM64；源码运行仍需手动更新。
 
-`--simple` 不会退出，而是以纯终端模式启动交互循环：不启动 Textual TUI，输出按事件顺序直接渲染到 stdout，适合对 TUI 终端控制序列支持不佳的环境。该模式只输出已完成的 Markdown 段落（不逐帧刷新尾部）；HITL、AskUser、`/load` 选择等交互会降级为终端菜单或文本输入；`/models`、`/skills-list`、`/memory-panel`、`/memory-config`、`/mcp-switch`、`/extra-tools`、`/copy`、`/layout`、`/title`、`/status`、`/tokens`、`/release-notes` 等管理命令均可在简单模式下直接使用。菜单支持方向键（包括小键盘方向键）选择，输入框支持左右移动光标、上下键跨行移动，并在首/末行继续翻阅历史；主输入是多行编辑框，支持 Ctrl+N 在光标处换行、Backspace/Delete 删除换行、Ctrl+V/Ctrl+O 附加剪贴板图片，也可直接粘贴图片文件路径，多行粘贴会保留换行，图片占位符可按整块删除或用方向键跳过；Tab 可补全斜杠命令、`/cd` 目录和启动工作目录，补全菜单可用上下键选择候选项且不会改动输入框的对话历史；Ctrl+P 切换计划/执行，Ctrl+C 取消当前输入（退出使用 `/quit`），Agent 运行期间按 Ctrl+G 可追加临时指令，临时指令输入框同样支持 Ctrl+V/Ctrl+O 附加剪贴板图片；会话标题加载或生成后会同步更新终端标题。可与 `--load` 组合：
+`--simple` 不会退出，而是以纯终端模式启动交互循环：不启动 Textual TUI，输出按事件顺序直接渲染到 stdout，适合对 TUI 终端控制序列支持不佳的环境。该模式只输出已完成的 Markdown 段落（不逐帧刷新尾部）；运行期间显示当前阶段状态（如生成、推理、工具执行）与每 5 秒的已用时间提示，工具执行期间实时输出增量输出（如终端命令的 stdout/stderr，暗色文本，工具结束时补换行），每轮结束输出耗时、输入/输出 token、缓存命中、上下文占比以及当前模型、协议与端点域名摘要；HITL、AskUser、`/load` 选择等交互会降级为终端菜单或文本输入；`/models`、`/skills-list`、`/memory-panel`、`/memory-config`、`/mcp-switch`、`/extra-tools`、`/copy`、`/layout`、`/title`、`/status`、`/tokens`、`/release-notes` 等管理命令均可在简单模式下直接使用。菜单支持方向键（包括小键盘方向键）选择，输入框支持左右移动光标、上下键跨行移动，并在首/末行继续翻阅历史；主输入是多行编辑框，支持 Ctrl+N 在光标处换行、Backspace/Delete 删除换行、Ctrl+V/Ctrl+O 附加剪贴板图片，也可直接粘贴图片文件路径，多行粘贴会保留换行，图片占位符可按整块删除或用方向键跳过；Tab 可补全斜杠命令、`/cd` 目录和启动工作目录，补全菜单可用上下键选择候选项且不会改动输入框的对话历史；Ctrl+P 切换计划/执行，Ctrl+C 取消当前输入（退出使用 `/quit`），Agent 运行期间按 Ctrl+G 可追加临时指令，临时指令输入框同样支持 Ctrl+V/Ctrl+O 附加剪贴板图片；会话标题加载或生成后会同步更新终端标题，运行期间终端标题带 `⏳` 运行状态前缀，回合结束时发出终端响铃与 OSC 9/OSC 777 完成提醒。可与 `--load` 组合：
 
 ```bash
 python main.py --simple
@@ -1026,7 +1028,14 @@ printf '第一轮：记住暗号 7391\n第二轮：暗号是什么？\n' \
     "configurable_paths": true,
     "skills_dirs_override": true,
     "notification_channel": "stream-json-notification-v1",
-    "skill_load_channel": "stream-json-skill-load-v1"
+    "status_channel": "stream-json-status-v1",
+    "skill_load_channel": "stream-json-skill-load-v1",
+    "reasoning_channel": "stream-json-reasoning-v1",
+    "usage_channel": "stream-json-usage-v1",
+    "tool_status_channel": "stream-json-tool-status-v1",
+    "tool_progress_channel": "stream-json-tool-progress-v1",
+    "task_update_channel": "stream-json-task-update-v1",
+    "heartbeat_channel": "stream-json-heartbeat-v1"
   }
 }
 ```
@@ -1164,7 +1173,17 @@ printf '%s\n' \
 
 - `text`：stdout 第一行是 `system/init` JSON，随后输出最终 assistant 文本；诊断信息走 stderr。
 - `json`：先输出一条 `system/init`，之后每轮输出一条 `result` 对象，包含 `result`、`session_id`、`usage`、`compactions`、`is_error`、`permission_denials`、`duration_ms`。
-- `stream-json`：逐行输出 `system/init`、`assistant_delta`（可选）、`assistant`、`tool_use`、`tool_result`、`compact`（压缩事件）、`status`（状态查询响应）、`result`。
+- `stream-json`：逐行输出 `system/init`、`assistant_delta`（可选）、`reasoning_delta`（可选）、`assistant`、`usage`（每次模型请求完成后的用量）、`tool_use`、`tool_status`（工具开始/结束状态）、`tool_progress`（工具增量输出，可选）、`tool_result`、`heartbeat`（真实进展心跳）、`task_update`（任务快照）、`compact`（压缩事件）、`status`（状态查询响应）、`result`。
+
+新增事件说明（现有事件形状保持不变）：
+
+- `reasoning_delta`：`{"type":"reasoning_delta","text":"...","seq":...,"ts":"...","turn_id":"...","session_id":"..."}`，仅在 `--include-partial-messages` 时输出，与 `assistant_delta` 同级；`system/init.capabilities.reasoning_channel` 为 `stream-json-reasoning-v1`。
+- `usage`：每次模型请求完成后输出一条，`usage` 为本次请求的归一化 token（`input_tokens`、`cached_tokens`、`cache_creation_tokens`、`uncached_input_tokens`、`output_tokens`），`cumulative` 为本轮累计，`context` 为上下文估算（`total`、`threshold`、`usage_percent`）；仅在 provider 返回 usage 时输出；`system/init.capabilities.usage_channel` 为 `stream-json-usage-v1`。
+- `tool_status`：每次工具执行输出两条，`status` 为 `start`（`tool_use` 之后、参数校验与执行之前，无 `elapsed_ms`）或 `completed`/`error`（`tool_result` 之后，带 `elapsed_ms`），字段 `tool_use_id`、`name`、`status`、`elapsed_ms`；`system/init.capabilities.tool_status_channel` 为 `stream-json-tool-status-v1`。
+- `tool_progress`：工具执行期间的增量输出（如 `RunTerminalCommand` 的 stdout/stderr），字段 `tool_use_id`、`name`、`output_delta`；仅在 `--include-partial-messages` 时输出，与 `assistant_delta` 同级；`system/init.capabilities.tool_progress_channel` 为 `stream-json-tool-progress-v1`。
+- `heartbeat`：仅在真实进展点输出（模型流式输出、模型请求完成、工具输出、工具完成），15 秒节流，不依赖定时器空转，因此卡住的工具不会持续重置外部空闲超时；字段 `phase`（`model_stream`/`model_request`/`tool_progress`/`tool_completed`）、`tool_name`、`elapsed_ms`（本轮已用时间）、`busy`；`system/init.capabilities.heartbeat_channel` 为 `stream-json-heartbeat-v1`。
+- `task_update`：任务管理类工具（`CreateTasks`、`UpdateTasksContent`、`UpdateTasksStatus`、`UpdateTasksDependencies`、`DeleteAllTasks`）成功执行后输出完整任务快照，字段 `tasks` 为 `[{task_id, subject, status, depend_on}]`；`system/init.capabilities.task_update_channel` 为 `stream-json-task-update-v1`。
+- 新事件带通用字段：`seq`（运行期事件序号）、`ts`（UTC ISO8601）、`turn_id`（当前轮次标识）。`assistant` 事件内容与既有事件字段保持原样。
 
 headless 每轮请求前会执行与 TUI 相同的两层上下文压缩，并通过 `compact` 事件暴露。`json` 格式把这些事件收在 `result.compactions`；`stream-json` 还会实时输出。
 

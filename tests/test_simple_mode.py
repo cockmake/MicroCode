@@ -1,5 +1,7 @@
 import asyncio
 import os
+import threading
+import time
 from io import StringIO
 from types import SimpleNamespace
 
@@ -16,6 +18,7 @@ from system import simple_management, simple_prompt, simple_terminal
 from system.models import ModelManager
 from system.simple_render import SimpleRenderer
 from system.stream_render import StreamRenderer
+from system.tool_progress import ToolProgressText
 from system.tui_types import TuiEvent, TuiRegion
 
 
@@ -76,6 +79,47 @@ def test_renderer_prints_blocks_in_order_and_skips_stream_tail():
     assert "unfinished tail" not in rendered
 
 
+def test_renderer_streams_tool_progress_tail_deltas():
+    renderer, output = _make_renderer()
+
+    renderer.handle(
+        TuiEvent(
+            TuiRegion.CONTENT,
+            ToolProgressText("chunk-1\n", delta="chunk-1\n"),
+            tail=True,
+        )
+    )
+    renderer.handle(
+        TuiEvent(
+            TuiRegion.CONTENT,
+            ToolProgressText("chunk-1\nchunk-2", delta="chunk-2"),
+            tail=True,
+        )
+    )
+    renderer.handle(TuiEvent(TuiRegion.CONTENT, "", tail=True))
+    renderer.handle(TuiEvent(TuiRegion.CONTENT, "after tool"))
+
+    rendered = output.getvalue()
+    assert rendered.index("chunk-1") < rendered.index("chunk-2")
+    assert rendered.index("chunk-2") < rendered.index("after tool")
+    assert "\x1b" not in rendered
+
+
+def test_renderer_skips_tool_progress_tail_while_foreground_input_active():
+    renderer, output = _make_renderer()
+
+    renderer._foreground_input_active = True
+    renderer.handle(
+        TuiEvent(
+            TuiRegion.CONTENT,
+            ToolProgressText("chunk", delta="chunk"),
+            tail=True,
+        )
+    )
+
+    assert output.getvalue() == ""
+
+
 def test_prompt_hitl_prints_full_details_before_short_menu(monkeypatch):
     renderer, output = _make_renderer()
     captured = {}
@@ -119,6 +163,143 @@ def test_renderer_skips_task_pane_refreshes():
     renderer.handle(TuiEvent(TuiRegion.TASK, Text("task pane content")))
 
     assert output.getvalue() == ""
+
+
+def test_renderer_prints_status_lines_and_skips_completion_duplicates():
+    renderer, output = _make_renderer()
+
+    renderer.handle(TuiEvent(TuiRegion.STATUS, "Awakening Orchestrator..."))
+    renderer.handle(TuiEvent(TuiRegion.STATUS, "Awakening Orchestrator..."))
+    renderer.handle(TuiEvent(TuiRegion.STATUS, "Orchestrator reasoning"))
+    renderer.handle(TuiEvent(TuiRegion.STATUS, "Orchestrator completed in 1.23s"))
+    renderer.handle(TuiEvent(TuiRegion.STATUS, "Orchestrator cancelled"))
+
+    rendered = output.getvalue()
+    assert rendered.count("Awakening Orchestrator...") == 1
+    assert "Orchestrator reasoning" in rendered
+    assert "completed in" not in rendered
+    assert "cancelled" not in rendered
+
+
+def test_renderer_skips_status_updates_while_foreground_input_is_active():
+    renderer, output = _make_renderer()
+
+    renderer._foreground_input_active = True
+    renderer.handle(TuiEvent(TuiRegion.STATUS, "⏳ 运行中… 5s"))
+    assert output.getvalue() == ""
+
+    renderer._foreground_input_active = False
+    renderer.handle(TuiEvent(TuiRegion.STATUS, "⏳ 运行中… 10s"))
+    assert "⏳ 运行中… 10s" in output.getvalue()
+
+
+def test_simple_status_ticker_emits_elapsed_updates(monkeypatch):
+    import main as main_module
+
+    captured = []
+    done = threading.Event()
+
+    def fake_post(region, payload=None, **kwargs):
+        captured.append((region, payload))
+        done.set()
+
+    monkeypatch.setattr(main_module, "post_tui", fake_post)
+    monkeypatch.setattr(main_module, "_SIMPLE_STATUS_TICK_INTERVAL", 0.01)
+    stop = threading.Event()
+    thread = threading.Thread(
+        target=main_module._simple_status_ticker,
+        args=(time.perf_counter(), stop),
+        daemon=True,
+    )
+    thread.start()
+    try:
+        assert done.wait(2.0)
+    finally:
+        stop.set()
+        thread.join(timeout=2.0)
+
+    assert captured[0][0] == TuiRegion.STATUS
+    assert "运行中" in captured[0][1]
+
+
+def test_simple_turn_summary_reports_duration_tokens_and_context(monkeypatch):
+    import main as main_module
+
+    captured = []
+    monkeypatch.setattr(
+        main_module,
+        "post_tui",
+        lambda region, payload=None, **kwargs: captured.append((region, payload)),
+    )
+    monkeypatch.setattr(main_module, "get_current_tools_definition", list)
+    monkeypatch.setattr(main_module, "get_context_token_limit", lambda: 1000)
+    monkeypatch.setattr(
+        main_module,
+        "estimate_token_breakdown",
+        lambda *args, **kwargs: {"system": 100, "user": 20},
+    )
+    history = [
+        {"role": "system", "content": "s"},
+        {
+            "role": "assistant",
+            "content": "old",
+            "usage": {"input_tokens": 999, "output_tokens": 999},
+        },
+        {
+            "role": "assistant",
+            "content": "new",
+            "usage": {
+                "input_tokens": 100,
+                "input_tokens_details": {"cached_tokens": 60},
+                "output_tokens": 5,
+            },
+        },
+    ]
+
+    main_module._render_simple_turn_summary(history, 2, 12.34)
+
+    assert len(captured) == 1
+    region, payload = captured[0]
+    assert region == TuiRegion.CONTENT
+    assert "✓ 12.3s" in payload
+    assert "输入 100" in payload
+    assert "缓存 60, 60%" in payload
+    assert "输出 5" in payload
+    assert "上下文 12.0%" in payload
+    assert "120/1.0k" in payload
+
+
+def test_simple_turn_summary_reports_current_model_protocol_and_domain(monkeypatch):
+    import main as main_module
+    from system.models import ModelConfig
+
+    captured = []
+    monkeypatch.setattr(
+        main_module,
+        "post_tui",
+        lambda region, payload=None, **kwargs: captured.append((region, payload)),
+    )
+    monkeypatch.setattr(main_module, "get_current_tools_definition", list)
+    monkeypatch.setattr(main_module, "get_context_token_limit", lambda: 0)
+    monkeypatch.setattr(
+        main_module,
+        "get_current_model_config",
+        lambda: ModelConfig(
+            "https://api.oneapi-comate.baidu-int.com/v1",
+            "key",
+            "deepseek-v4.1-flash-1214",
+            message_format="anthropic",
+        ),
+    )
+    history = [{"role": "assistant", "content": "new"}]
+
+    main_module._render_simple_turn_summary(history, 0, 1.0)
+
+    assert len(captured) == 1
+    payload = captured[0][1]
+    assert "模型 deepseek-v4.1-flash-1214" in payload
+    assert "协议 anthropic" in payload
+    assert "api.oneapi-comate.baidu-int.com" in payload
 
 
 def test_choose_returns_numbered_option(monkeypatch):
@@ -514,6 +695,33 @@ def test_update_terminal_title_uses_conversation_title(monkeypatch):
     main._update_terminal_title()
 
     assert captured == ["MakeCode · Demo"]
+
+
+def test_update_terminal_title_marks_running_state(monkeypatch):
+    import main
+
+    monkeypatch.setattr(main, "_get_current_conversation_title", lambda: "Demo")
+    monkeypatch.setattr(main, "_terminal_title_supported", lambda: True)
+    captured = []
+    monkeypatch.setattr(main, "set_terminal_title", captured.append)
+
+    main._update_terminal_title(running=True)
+    main._update_terminal_title()
+
+    assert captured == ["⏳ MakeCode · Demo", "MakeCode · Demo"]
+
+
+def test_update_terminal_title_marks_running_state_without_title(monkeypatch):
+    import main
+
+    monkeypatch.setattr(main, "_get_current_conversation_title", lambda: None)
+    monkeypatch.setattr(main, "_terminal_title_supported", lambda: True)
+    captured = []
+    monkeypatch.setattr(main, "set_terminal_title", captured.append)
+
+    main._update_terminal_title(running=True)
+
+    assert captured == ["⏳ MakeCode"]
 
 
 def test_interactive_choose_navigates_with_arrow_keys():

@@ -15,6 +15,7 @@ from rich.text import Text
 
 from system import simple_input, simple_management, simple_prompt, simple_terminal
 from system.simple_menu import ChoiceMenu
+from system.tool_progress import ToolProgressText
 from system.tui_types import TuiEvent, TuiRegion
 from utils.text_sanitize import sanitize_control_characters
 
@@ -26,8 +27,6 @@ _REGION_LABELS = {
 # Task 面板在 TUI 中是整块刷新，逐次打印会造成大量重复内容；
 # 简单模式只在用户显式执行 /tasks 时输出任务表。
 _SUPPRESSED_REGIONS = {
-    TuiRegion.STATUS,
-    TuiRegion.RUNTIME_INFO,
     TuiRegion.TASK,
 }
 
@@ -60,9 +59,17 @@ class SimpleRenderer:
         self._temporary_query_prompt_active = False
         self._foreground_input_active = False
         self._pending_input: str | None = None
+        self._last_status_text: str | None = None
+        self._tool_progress_line_open = False
 
     def handle(self, event: TuiEvent) -> None:
         if event.region in _SUPPRESSED_REGIONS:
+            return
+        if event.region in (TuiRegion.STATUS, TuiRegion.RUNTIME_INFO):
+            self._handle_status_event(event)
+            return
+        if event.tail:
+            self._handle_tool_progress_event(event)
             return
 
         with self._lock:
@@ -72,6 +79,49 @@ class SimpleRenderer:
                 return
 
             self._render_event(event)
+
+    def _handle_status_event(self, event: TuiEvent) -> None:
+        with self._lock:
+            if self._foreground_input_active:
+                return
+            payload = event.payload
+            text = getattr(payload, "plain", None)
+            if text is None:
+                text = "" if payload is None else str(payload)
+            text = sanitize_control_characters(text).strip()
+            if not text:
+                self._last_status_text = None
+                return
+            if text == self._last_status_text:
+                return
+            if " completed in " in text or text.endswith(" cancelled"):
+                # 完成/取消信息已由 Background 区域输出，避免重复打印。
+                self._last_status_text = None
+                return
+            self._last_status_text = text
+            self.console.print(Text(text, style="dim"))
+
+    def _handle_tool_progress_event(self, event: TuiEvent) -> None:
+        """实时输出工具增量文本；普通流式尾部（Text）仍按原行为跳过。"""
+        payload = event.payload
+        if not isinstance(payload, ToolProgressText):
+            if event.payload in (None, "") and not event.clear:
+                self._finish_tool_progress_line()
+            return
+        with self._lock:
+            if self._foreground_input_active:
+                return
+            delta = sanitize_control_characters(payload.delta)
+            if not delta:
+                return
+            self.console.print(Text(delta, style="dim"), end="", soft_wrap=True)
+            self._tool_progress_line_open = not delta.endswith("\n")
+
+    def _finish_tool_progress_line(self) -> None:
+        if not self._tool_progress_line_open:
+            return
+        self._tool_progress_line_open = False
+        self.console.print()
 
     @staticmethod
     def _event_has_output(event: TuiEvent) -> bool:

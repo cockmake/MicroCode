@@ -316,3 +316,90 @@ async def test_main_agent_live_tool_round_posts_call_and_result_blocks():
     assert "Invalid arguments for FilePatch" in str(content_posts[6].args[1])
     assert content_posts[7].kwargs["collapsible_close"] is True
     assert content_posts[7].kwargs["collapsible_title"] == "🛠️ Tool: FilePatch"
+
+
+@pytest.mark.anyio
+async def test_main_agent_tool_progress_uses_tail_without_extra_content_blocks():
+    import main as main_module
+    from system.tool_progress import ToolProgressText, emit_tool_progress
+
+    messages = [
+        {"role": "system", "content": "system"},
+        {"role": "user", "content": "read the file"},
+    ]
+    tool_call = {
+        "id": "call_read",
+        "name": "FileRead",
+        "arguments": '{"path":"a.txt"}',
+    }
+    responses = [
+        (
+            "",
+            [tool_call],
+            {"role": "assistant", "content": None, "tool_calls": [tool_call]},
+            False,
+        ),
+        (
+            "done",
+            [],
+            {"role": "assistant", "content": "done"},
+            False,
+        ),
+    ]
+
+    class FakeClient:
+        @staticmethod
+        def append_assistant_message(history, message):
+            history.append(message)
+
+        @staticmethod
+        def format_tool_result(tool_id, tool_name, output):
+            return {
+                "role": "tool",
+                "tool_call_id": tool_id,
+                "name": tool_name,
+                "content": output,
+            }
+
+    def handler(**kwargs):
+        emit_tool_progress("live output\n")
+        return "ok"
+
+    with patch.object(main_module, "compact_tool_outputs"), \
+            patch.object(main_module, "get_dynamic_system_prompt", return_value="system"), \
+            patch.object(main_module, "get_current_tools_definition", return_value=[]), \
+            patch.object(main_module, "_render_token_usage"), \
+            patch.object(main_module, "_stream_with_render", AsyncMock(side_effect=responses)), \
+            patch.object(main_module.GLOBAL_MCP_MANAGER, "get_registry_snapshot", return_value=([], {})), \
+            patch.object(main_module.CONVERSATION_STORE, "save_messages"), \
+            patch.object(main_module, "estimate_tokens", return_value=0), \
+            patch.object(main_module, "_apply_pending_title"), \
+            patch.object(main_module, "_generate_title_if_missing", new_callable=AsyncMock, return_value=False), \
+            patch.object(main_module, "post_tui") as post_tui, \
+            patch.object(main_module, "is_plan_mode", return_value=False), \
+            patch.object(main_module, "BASE_SUPER_TOOLS_HANDLERS", {"FileRead": handler}), \
+            patch.object(main_module, "consume_temporary_query", return_value=None), \
+            patch.object(main_module, "clear_temporary_query"), \
+            patch.object(main_module, "set_temporary_query_enabled"):
+        committed = await main_module._agent_loop_with_client(messages, FakeClient())
+
+    assert committed is True
+    content_posts = [
+        call for call in post_tui.call_args_list
+        if call.args
+        and call.args[0] == main_module.TuiRegion.CONTENT
+        and not call.kwargs.get("tail")
+    ]
+    assert len(content_posts) == 4
+    tail_posts = [
+        call for call in post_tui.call_args_list
+        if call.args
+        and call.args[0] == main_module.TuiRegion.CONTENT
+        and call.kwargs.get("tail")
+    ]
+    progress_payloads = [
+        call.args[1] for call in tail_posts if isinstance(call.args[1], ToolProgressText)
+    ]
+    assert progress_payloads
+    assert progress_payloads[0].delta == "live output\n"
+    assert tail_posts[-1].args[1] == ""

@@ -130,6 +130,19 @@ class StreamJsonWriter:
             }
         )
 
+    def _new_event_payload(
+        self,
+        event_type: str,
+        event: dict[str, Any],
+        **fields: Any,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"type": event_type, **fields}
+        for key in ("seq", "ts", "turn_id"):
+            if key in event:
+                payload[key] = event[key]
+        payload["session_id"] = self._session_id
+        return payload
+
     def handle_runtime_event(self, event: dict[str, Any]) -> None:
         event_type = event.get("type")
         if event_type == "text_delta":
@@ -142,6 +155,16 @@ class StreamJsonWriter:
                     }
                 )
             return
+        if event_type == "reasoning_delta":
+            if self._include_partial:
+                self.write(
+                    self._new_event_payload(
+                        "reasoning_delta",
+                        event,
+                        text=event.get("text", ""),
+                    )
+                )
+            return
         if event_type == "assistant_done":
             self.write(
                 {
@@ -149,6 +172,62 @@ class StreamJsonWriter:
                     "message": event.get("message"),
                     "session_id": self._session_id,
                 }
+            )
+            return
+        if event_type == "usage":
+            self.write(
+                self._new_event_payload(
+                    "usage",
+                    event,
+                    usage=event.get("usage", {}),
+                    cumulative=event.get("cumulative", {}),
+                    context=event.get("context", {}),
+                )
+            )
+            return
+        if event_type == "tool_status":
+            fields: dict[str, Any] = {
+                "tool_use_id": event.get("tool_use_id"),
+                "name": event.get("name"),
+                "status": event.get("status"),
+            }
+            if "elapsed_ms" in event:
+                fields["elapsed_ms"] = event.get("elapsed_ms")
+            self.write(
+                self._new_event_payload("tool_status", event, **fields)
+            )
+            return
+        if event_type == "tool_progress":
+            if self._include_partial:
+                self.write(
+                    self._new_event_payload(
+                        "tool_progress",
+                        event,
+                        tool_use_id=event.get("tool_use_id"),
+                        name=event.get("name"),
+                        output_delta=event.get("output_delta", ""),
+                    )
+                )
+            return
+        if event_type == "heartbeat":
+            self.write(
+                self._new_event_payload(
+                    "heartbeat",
+                    event,
+                    phase=event.get("phase"),
+                    tool_name=event.get("tool_name"),
+                    elapsed_ms=event.get("elapsed_ms", 0),
+                    busy=bool(event.get("busy", False)),
+                )
+            )
+            return
+        if event_type == "task_update":
+            self.write(
+                self._new_event_payload(
+                    "task_update",
+                    event,
+                    tasks=event.get("tasks", []),
+                )
             )
             return
         if event_type == "compact":

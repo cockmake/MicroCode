@@ -93,6 +93,12 @@ def test_text_mode_emits_init_json_then_answer(runner_env, capsys):
         "notification_channel": "stream-json-notification-v1",
         "status_channel": "stream-json-status-v1",
         "skill_load_channel": "stream-json-skill-load-v1",
+        "reasoning_channel": "stream-json-reasoning-v1",
+        "usage_channel": "stream-json-usage-v1",
+        "tool_status_channel": "stream-json-tool-status-v1",
+        "tool_progress_channel": "stream-json-tool-progress-v1",
+        "task_update_channel": "stream-json-task-update-v1",
+        "heartbeat_channel": "stream-json-heartbeat-v1",
     }
     assert set(init["config_paths"]) == {
         "shared_config_dir",
@@ -556,6 +562,270 @@ def test_stream_json_mode_emits_protocol_events(runner_env, capsys, monkeypatch)
     assert payloads[0]["mode"] == "one-shot"
     assert payloads[0]["output_format"] == "stream-json"
     assert payloads[-1]["subtype"] == "success"
+
+
+def test_stream_json_mode_emits_reasoning_and_usage_events(
+    runner_env, capsys, monkeypatch
+):
+    async def run_turn(self, prompt):
+        handler = self.kwargs["event_handler"]
+        handler(
+            {
+                "type": "reasoning_delta",
+                "text": "think",
+                "seq": 2,
+                "ts": "2026-12-18T12:00:00Z",
+                "turn_id": "turn_1",
+            }
+        )
+        handler(
+            {
+                "type": "assistant_done",
+                "message": {"role": "assistant", "content": "ok"},
+                "text": "ok",
+                "tool_calls": [],
+            }
+        )
+        handler(
+            {
+                "type": "usage",
+                "usage": {"input_tokens": 10, "output_tokens": 2},
+                "cumulative": {"input_tokens": 10, "output_tokens": 2},
+                "context": {
+                    "total": 12,
+                    "threshold": 100,
+                    "usage_percent": 12.0,
+                },
+                "seq": 3,
+                "ts": "2026-12-18T12:00:01Z",
+                "turn_id": "turn_1",
+            }
+        )
+        return self.result
+
+    monkeypatch.setattr(FakeRuntime, "run_turn", run_turn)
+
+    result = headless_module.run_headless(
+        HeadlessOptions(
+            prompt="hi",
+            output_format="stream-json",
+            include_partial_messages=True,
+        )
+    )
+
+    payloads = [
+        json.loads(line)
+        for line in capsys.readouterr().out.splitlines()
+        if line.strip()
+    ]
+    assert result == 0
+    assert [payload["type"] for payload in payloads] == [
+        "system",
+        "reasoning_delta",
+        "assistant",
+        "usage",
+        "result",
+    ]
+    assert payloads[1] == {
+        "type": "reasoning_delta",
+        "text": "think",
+        "seq": 2,
+        "ts": "2026-12-18T12:00:00Z",
+        "turn_id": "turn_1",
+        "session_id": payloads[0]["session_id"],
+    }
+    assert payloads[3]["usage"] == {"input_tokens": 10, "output_tokens": 2}
+    assert payloads[3]["context"]["threshold"] == 100
+
+
+def test_stream_json_mode_hides_reasoning_delta_without_partial_messages(
+    runner_env, capsys, monkeypatch
+):
+    async def run_turn(self, prompt):
+        handler = self.kwargs["event_handler"]
+        handler({"type": "reasoning_delta", "text": "think"})
+        handler(
+            {
+                "type": "assistant_done",
+                "message": {"role": "assistant", "content": "ok"},
+                "text": "ok",
+                "tool_calls": [],
+            }
+        )
+        return self.result
+
+    monkeypatch.setattr(FakeRuntime, "run_turn", run_turn)
+
+    result = headless_module.run_headless(
+        HeadlessOptions(prompt="hi", output_format="stream-json")
+    )
+
+    payloads = [
+        json.loads(line)
+        for line in capsys.readouterr().out.splitlines()
+        if line.strip()
+    ]
+    assert result == 0
+    assert [payload["type"] for payload in payloads] == [
+        "system",
+        "assistant",
+        "result",
+    ]
+
+
+def test_stream_json_mode_emits_tool_lifecycle_events_with_partial_messages(
+    runner_env, capsys, monkeypatch
+):
+    async def run_turn(self, prompt):
+        handler = self.kwargs["event_handler"]
+        handler(
+            {
+                "type": "tool_status",
+                "tool_use_id": "t1",
+                "name": "RunTerminalCommand",
+                "status": "start",
+                "seq": 2,
+                "ts": "2026-12-18T12:00:00Z",
+                "turn_id": "turn_1",
+            }
+        )
+        handler(
+            {
+                "type": "tool_progress",
+                "tool_use_id": "t1",
+                "name": "RunTerminalCommand",
+                "output_delta": "hello\n",
+                "seq": 3,
+                "ts": "2026-12-18T12:00:01Z",
+                "turn_id": "turn_1",
+            }
+        )
+        handler(
+            {
+                "type": "tool_status",
+                "tool_use_id": "t1",
+                "name": "RunTerminalCommand",
+                "status": "completed",
+                "elapsed_ms": 12,
+                "seq": 4,
+                "ts": "2026-12-18T12:00:02Z",
+                "turn_id": "turn_1",
+            }
+        )
+        handler(
+            {
+                "type": "heartbeat",
+                "phase": "tool_completed",
+                "tool_name": "RunTerminalCommand",
+                "elapsed_ms": 15000,
+                "busy": True,
+                "seq": 5,
+                "ts": "2026-12-18T12:00:03Z",
+                "turn_id": "turn_1",
+            }
+        )
+        handler(
+            {
+                "type": "task_update",
+                "tasks": [
+                    {
+                        "task_id": "1",
+                        "subject": "Plan",
+                        "status": "completed",
+                        "depend_on": [],
+                    }
+                ],
+                "seq": 6,
+                "ts": "2026-12-18T12:00:04Z",
+                "turn_id": "turn_1",
+            }
+        )
+        return self.result
+
+    monkeypatch.setattr(FakeRuntime, "run_turn", run_turn)
+
+    result = headless_module.run_headless(
+        HeadlessOptions(
+            prompt="hi",
+            output_format="stream-json",
+            include_partial_messages=True,
+        )
+    )
+
+    payloads = [
+        json.loads(line)
+        for line in capsys.readouterr().out.splitlines()
+        if line.strip()
+    ]
+    assert result == 0
+    assert [payload["type"] for payload in payloads] == [
+        "system",
+        "tool_status",
+        "tool_progress",
+        "tool_status",
+        "heartbeat",
+        "task_update",
+        "result",
+    ]
+    session_id = payloads[0]["session_id"]
+    assert payloads[1]["status"] == "start"
+    assert payloads[1]["tool_use_id"] == "t1"
+    assert payloads[1]["session_id"] == session_id
+    assert payloads[2]["output_delta"] == "hello\n"
+    assert payloads[2]["session_id"] == session_id
+    assert payloads[3]["status"] == "completed"
+    assert payloads[3]["elapsed_ms"] == 12
+    assert payloads[4]["phase"] == "tool_completed"
+    assert payloads[4]["busy"] is True
+    assert payloads[5]["tasks"][0]["task_id"] == "1"
+
+
+def test_stream_json_mode_hides_tool_progress_without_partial_messages(
+    runner_env, capsys, monkeypatch
+):
+    async def run_turn(self, prompt):
+        handler = self.kwargs["event_handler"]
+        handler(
+            {
+                "type": "tool_status",
+                "tool_use_id": "t1",
+                "name": "RunTerminalCommand",
+                "status": "start",
+                "seq": 2,
+                "ts": "2026-12-18T12:00:00Z",
+                "turn_id": "turn_1",
+            }
+        )
+        handler(
+            {
+                "type": "tool_progress",
+                "tool_use_id": "t1",
+                "name": "RunTerminalCommand",
+                "output_delta": "hello\n",
+                "seq": 3,
+                "ts": "2026-12-18T12:00:01Z",
+                "turn_id": "turn_1",
+            }
+        )
+        return self.result
+
+    monkeypatch.setattr(FakeRuntime, "run_turn", run_turn)
+
+    result = headless_module.run_headless(
+        HeadlessOptions(prompt="hi", output_format="stream-json")
+    )
+
+    payloads = [
+        json.loads(line)
+        for line in capsys.readouterr().out.splitlines()
+        if line.strip()
+    ]
+    assert result == 0
+    assert [payload["type"] for payload in payloads] == [
+        "system",
+        "tool_status",
+        "result",
+    ]
 
 
 def test_fork_session_activates_new_session_for_stream_init(runner_env, capsys):

@@ -23,8 +23,10 @@ from system.console_render import (
     _render_tool_output,
     console_lock,
     get_sub_agent_console,
+    render_tool_progress_tail,
 )
 from system.models import get_current_model_config
+from system.tool_progress import tool_progress_scope
 from system.tui_proxies import choose_delegate_tasks_tui, post_tui
 from system.tui_types import TuiRegion
 from system.window_attention import request_window_attention
@@ -683,6 +685,19 @@ class TeammateManager:
 
                 args = tool_args
                 tool_error = False
+                progress_text = ""
+
+                def _emit_progress(chunk: str) -> None:
+                    nonlocal progress_text
+                    if not chunk or not get_sub_agent_console():
+                        return
+                    progress_text += chunk
+                    post_tui(
+                        TuiRegion.BACKGROUND,
+                        render_tool_progress_tail(progress_text, chunk),
+                        tail=True,
+                    )
+
                 try:
                     handler = sub_handlers.get(tool_name)
                     if not handler:
@@ -694,21 +709,23 @@ class TeammateManager:
                             tool_args,
                             SUB_AGENT_TOOL_MODELS[tool_name],
                         )
-                        if inspect.iscoroutinefunction(handler):
-                            output = await handler(**args)
-                        else:
-                            output = await asyncio.to_thread(handler, **args)
-                            if inspect.isawaitable(output):
-                                output = await output
+                        with tool_progress_scope(_emit_progress):
+                            if inspect.iscoroutinefunction(handler):
+                                output = await handler(**args)
+                            else:
+                                output = await asyncio.to_thread(handler, **args)
+                                if inspect.isawaitable(output):
+                                    output = await output
                         tool_error = is_tool_error_output(output)
                     elif tool_name in mcp_handlers:
                         args = parse_tool_arguments(tool_name, tool_args)
-                        if inspect.iscoroutinefunction(handler):
-                            output = await handler(**args)
-                        else:
-                            output = await asyncio.to_thread(handler, **args)
-                            if inspect.isawaitable(output):
-                                output = await output
+                        with tool_progress_scope(_emit_progress):
+                            if inspect.iscoroutinefunction(handler):
+                                output = await handler(**args)
+                            else:
+                                output = await asyncio.to_thread(handler, **args)
+                                if inspect.isawaitable(output):
+                                    output = await output
                         tool_error = is_tool_error_output(output)
                     else:
                         raise RuntimeError(
@@ -724,6 +741,8 @@ class TeammateManager:
                         e,
                     )
                     output = f"Error: {e}."
+                if progress_text:
+                    post_tui(TuiRegion.BACKGROUND, "", tail=True)
                 # 回显工具输出结果到主控制台（如果启用）
                 if get_sub_agent_console():
                     kw_args = {

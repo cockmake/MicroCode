@@ -12,6 +12,7 @@ from system.console_render import (
     _terminal_output_text,
     render_content_assistant_message,
     render_model_markdown,
+    render_tool_progress_tail,
     render_tool_result_block,
 )
 from system.stream_render import StreamRenderer
@@ -514,3 +515,14 @@ def test_commit_marks_the_tail_as_just_updated_for_throttling():
         renderer._update_tail(remaining + "继续", force=True)
 
     assert [bool(kwargs.get("tail")) for _, _, kwargs in events] == [False, True]
+
+
+def test_render_tool_progress_tail_truncates_lines_and_strips_ansi():
+    text = "\n".join(f"line {index}" for index in range(20)) + "\n\x1b[31mred\x1b[0m"
+    payload = render_tool_progress_tail(text, "delta\x1b[32m\n")
+
+    assert "line 0" not in payload.plain
+    assert "line 19" in payload.plain
+    assert "red" in payload.plain
+    assert "\x1b" not in payload.plain
+    assert payload.delta == "delta\n"

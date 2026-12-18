@@ -368,6 +368,12 @@ def test_system_init_reports_config_paths_and_capabilities(
         "notification_channel": "stream-json-notification-v1",
         "status_channel": "stream-json-status-v1",
         "skill_load_channel": "stream-json-skill-load-v1",
+        "reasoning_channel": "stream-json-reasoning-v1",
+        "usage_channel": "stream-json-usage-v1",
+        "tool_status_channel": "stream-json-tool-status-v1",
+        "tool_progress_channel": "stream-json-tool-progress-v1",
+        "task_update_channel": "stream-json-task-update-v1",
+        "heartbeat_channel": "stream-json-heartbeat-v1",
     }
     assert not default_shared.exists()
     assert not (workspace / ".makecode").exists()

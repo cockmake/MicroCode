@@ -124,6 +124,29 @@ async def test_top_bar_displays_and_refreshes_conversation_title():
 
 
 @pytest.mark.anyio
+async def test_terminal_title_reflects_agent_loop_state(monkeypatch):
+    titles = []
+    monkeypatch.setattr("system.tui_app.set_terminal_title", titles.append)
+    app = MakeCodeTuiApp(conversation_title_provider=lambda: "Demo")
+
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        titles.clear()
+
+        app.set_agent_loop_active(True)
+        await pilot.pause()
+
+        assert titles[-1] == "⏳ MakeCode · Demo"
+        assert app.title == "MakeCode · Demo"
+
+        app.set_agent_loop_active(False)
+        await pilot.pause()
+
+        assert titles[-1] == "MakeCode · Demo"
+        assert app.title == "MakeCode · Demo"
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("width", [86, 140, 180])
 @pytest.mark.skipif(sys.platform == "win32", reason="Textual test timing is unstable on Windows CI")
 async def test_footer_shows_current_version_at_bottom_right(width):

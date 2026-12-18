@@ -169,6 +169,45 @@ def build_llm_result(
     )
 
 
+def normalize_usage_tokens(usage: Any) -> dict[str, int]:
+    """Normalize provider usage dicts into comparable token counters."""
+    if not isinstance(usage, dict):
+        return {}
+    cached_tokens = None
+    for key in ("input_tokens_details", "prompt_tokens_details"):
+        details = usage.get(key)
+        if isinstance(details, dict) and details.get("cached_tokens") is not None:
+            cached_tokens = details.get("cached_tokens")
+            break
+    if cached_tokens is None:
+        cached_tokens = usage.get("cache_read_input_tokens")
+    input_tokens = usage.get("input_tokens")
+    if input_tokens is None:
+        input_tokens = usage.get("prompt_tokens")
+    output_tokens = usage.get("output_tokens")
+    if output_tokens is None:
+        output_tokens = usage.get("completion_tokens")
+    creation_tokens = int(usage.get("cache_creation_input_tokens") or 0)
+    cached_tokens = int(cached_tokens or 0)
+    # Anthropic reports only uncached input in ``input_tokens`` while OpenAI
+    # reports the whole prompt. Normalize both to total prompt tokens so cache
+    # hit ratios are comparable across protocols.
+    if "cache_read_input_tokens" in usage or "cache_creation_input_tokens" in usage:
+        total_input_tokens = int(input_tokens or 0) + cached_tokens + creation_tokens
+    else:
+        total_input_tokens = int(input_tokens or 0)
+    return {
+        "input_tokens": total_input_tokens,
+        "cached_tokens": cached_tokens,
+        "cache_creation_tokens": creation_tokens,
+        "uncached_input_tokens": max(
+            total_input_tokens - cached_tokens - creation_tokens,
+            0,
+        ),
+        "output_tokens": int(output_tokens or 0),
+    }
+
+
 def strip_native_message_payloads(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     sanitized = copy.deepcopy(messages)
     for message in sanitized:
@@ -702,6 +741,7 @@ def _openai_content(content: Any, conversation_root: Path | None) -> Any:
 def sanitize_openai_messages(
     messages: list[dict[str, Any]],
     conversation_root: Path | None = None,
+    model: str | None = None,
 ) -> list[dict[str, Any]]:
     sanitized = []
     for message in normalize_tool_messages(messages):
@@ -723,9 +763,10 @@ def sanitize_openai_messages(
         if role in {"system", "user", "assistant", "tool"} and message.get("name"):
             clean_message["name"] = message["name"]
         if role == "assistant":
-            reasoning_content = message.get("reasoning_content")
-            if isinstance(reasoning_content, str) and reasoning_content:
-                clean_message["reasoning_content"] = reasoning_content
+            if reasoning_replay_allowed(message, "openai_chat", model):
+                reasoning_content = message_reasoning_text(message)
+                if reasoning_content:
+                    clean_message["reasoning_content"] = reasoning_content
             tool_calls = message.get("tool_calls") or _tool_calls_from_content_blocks(message)
             if tool_calls:
                 clean_message["tool_calls"] = _openai_tool_calls(tool_calls)
@@ -808,7 +849,11 @@ class AsyncChatAPIClient(AsyncBaseLLMClient):
         messages: list,
         tools: list | None = None,
     ):
-        request_messages = sanitize_openai_messages(messages, self.conversation_root)
+        request_messages = sanitize_openai_messages(
+            messages,
+            self.conversation_root,
+            model=self.model,
+        )
         kwargs = {
             "model": self.model,
             "messages": request_messages,
@@ -1019,18 +1064,27 @@ def _anthropic_user_content(
     return blocks
 
 
-def _anthropic_assistant_content(message: dict[str, Any]) -> list[dict[str, Any]]:
+def _anthropic_assistant_content(
+    message: dict[str, Any],
+    model: str | None = None,
+) -> list[dict[str, Any]]:
     metadata = message.get("message_metadata")
-    # Anthropic 的 thinking 块不是 origin-locked：跨模型回放由服务端渲染或静默丢弃，
-    # 而客户端剥离反而可能触发 ordering/signature 400，因此不按模型区分。
+    # 同协议回放原始 thinking 块（跨模型也可以）；服务端决定保留还是丢弃。
+    native_blocks = metadata.get("native_blocks") if isinstance(metadata, dict) else None
     if (
         isinstance(metadata, dict)
         and metadata.get("source_format") == "anthropic"
-        and isinstance(metadata.get("native_blocks"), list)
+        and isinstance(native_blocks, list)
+        and native_blocks
     ):
-        return copy.deepcopy(metadata["native_blocks"])
+        return copy.deepcopy(native_blocks)
 
     blocks = []
+    # 跨协议但同 MODEL_ID 时复用思维链文本，使用 Anthropic 的 thinking 字段。
+    if reasoning_replay_allowed(message, "anthropic", model):
+        reasoning_text = message_reasoning_text(message)
+        if reasoning_text:
+            blocks.append({"type": "thinking", "thinking": reasoning_text})
     content = message.get("content")
     if isinstance(content, str) and content:
         blocks.append({"type": "text", "text": content})
@@ -1053,6 +1107,7 @@ def _anthropic_assistant_content(message: dict[str, Any]) -> list[dict[str, Any]
 def build_anthropic_request_messages(
     messages: list[dict[str, Any]],
     conversation_root: Path | None = None,
+    model: str | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
     messages = normalize_tool_messages(messages)
     system_parts = []
@@ -1086,7 +1141,7 @@ def build_anthropic_request_messages(
             continue
 
         if role == "assistant":
-            content = _anthropic_assistant_content(message)
+            content = _anthropic_assistant_content(message, model)
         elif role == "user":
             content = _anthropic_user_content(message.get("content"), conversation_root)
         else:
@@ -1211,16 +1266,37 @@ def _openai_responses_function_call_item(tool_call: dict[str, Any]) -> dict[str,
     }
 
 
-def _openai_responses_assistant_items(message: dict[str, Any]) -> list[dict[str, Any]]:
+def _openai_responses_reasoning_input_item(text: str) -> dict[str, Any]:
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:24]
+    return {
+        "type": "reasoning",
+        "id": f"rs_mc_{digest}",
+        "summary": [],
+        "content": [{"type": "reasoning_text", "text": text}],
+    }
+
+
+def _openai_responses_assistant_items(
+    message: dict[str, Any],
+    model: str | None = None,
+) -> list[dict[str, Any]]:
     metadata = message.get("message_metadata")
+    native_blocks = metadata.get("native_blocks") if isinstance(metadata, dict) else None
+    # 同协议回放原始 output items（跨模型也可以）。
     if (
         isinstance(metadata, dict)
         and metadata.get("source_format") == "openai_responses"
-        and isinstance(metadata.get("native_blocks"), list)
+        and isinstance(native_blocks, list)
+        and native_blocks
     ):
-        return copy.deepcopy(metadata["native_blocks"])
+        return copy.deepcopy(native_blocks)
 
     items = []
+    # 跨协议但同 MODEL_ID 时复用思维链文本，使用 Responses 的 reasoning item。
+    if reasoning_replay_allowed(message, "openai_responses", model):
+        reasoning_text = message_reasoning_text(message)
+        if reasoning_text:
+            items.append(_openai_responses_reasoning_input_item(reasoning_text))
     # 压缩会使原生快照失效，但规范化块仍保留 message/tool 的顺序和 phase。
     if (
         isinstance(metadata, dict)
@@ -1279,6 +1355,7 @@ def _openai_responses_tool_output(message: dict[str, Any]) -> dict[str, Any]:
 def build_openai_responses_request(
     messages: list[dict[str, Any]],
     conversation_root: Path | None = None,
+    model: str | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
     system_parts = []
     request_items = []
@@ -1291,12 +1368,92 @@ def build_openai_responses_request(
         elif role == "tool":
             request_items.append(_openai_responses_tool_output(message))
         elif role == "assistant":
-            request_items.extend(_openai_responses_assistant_items(message))
+            request_items.extend(_openai_responses_assistant_items(message, model))
         elif role == "user":
             content = _openai_responses_user_content(message.get("content"), conversation_root)
             request_items.append({"role": "user", "content": content})
 
     return "\n\n".join(system_parts), request_items
+
+
+def openai_responses_reasoning_text(block: dict[str, Any]) -> str:
+    """Extract visible reasoning text from a Responses ``reasoning`` item.
+
+    Most providers return the summary in ``summary`` (``summary_text``), while
+    some gateways return the raw reasoning in ``content`` (``reasoning_text``)
+    with an empty ``summary``.
+    """
+    for key in ("summary", "content"):
+        text = "".join(
+            part.get("text", "")
+            for part in block.get(key) or []
+            if isinstance(part, dict)
+            and part.get("type") in {"summary_text", "reasoning_text", "text"}
+        )
+        if text:
+            return text
+    return ""
+
+
+def _native_reasoning_text(message: dict[str, Any]) -> str:
+    metadata = message.get("message_metadata")
+    if not isinstance(metadata, dict):
+        return ""
+    native_blocks = metadata.get("native_blocks")
+    if not isinstance(native_blocks, list):
+        return ""
+    source_format = metadata.get("source_format")
+    if source_format == "anthropic":
+        return "".join(
+            block.get("thinking", "")
+            for block in native_blocks
+            if isinstance(block, dict) and block.get("type") == "thinking"
+        )
+    if source_format == "openai_responses":
+        return "".join(
+            openai_responses_reasoning_text(block)
+            for block in native_blocks
+            if isinstance(block, dict) and block.get("type") == "reasoning"
+        )
+    return ""
+
+
+def reasoning_replay_allowed(
+    message: dict[str, Any],
+    message_format: str | None,
+    model: str | None = None,
+) -> bool:
+    """Protocol/model switch rule for reusing reasoning content.
+
+    Reasoning is reused when the message came from the same protocol
+    (regardless of model) or from a different protocol with the same model id.
+    """
+    target_format = message_format or "openai_chat"
+    metadata = message.get("message_metadata")
+    if not isinstance(metadata, dict):
+        return target_format == "openai_chat"
+    source_format = metadata.get("source_format")
+    if source_format == target_format or (
+        source_format is None and target_format == "openai_chat"
+    ):
+        return True
+    source_model = metadata.get("source_model")
+    return bool(model) and isinstance(source_model, str) and source_model == model
+
+
+def message_reasoning_text(message: dict[str, Any]) -> str:
+    """Return the visible reasoning text of an assistant message."""
+    native_text = _native_reasoning_text(message)
+    if native_text:
+        return native_text
+    reasoning = message.get("reasoning_content")
+    if isinstance(reasoning, str) and reasoning:
+        return reasoning
+    return "".join(
+        block.get("text", "")
+        for block in message.get("content_blocks") or []
+        if isinstance(block, dict) and block.get("type") == "reasoning"
+    )
 
 
 def _normalized_openai_responses_blocks(native_blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1316,11 +1473,7 @@ def _normalized_openai_responses_blocks(native_blocks: list[dict[str, Any]]) -> 
                 normalized.append(normalized_message)
             continue
         if block_type == "reasoning":
-            summary = "".join(
-                part.get("text", "")
-                for part in block.get("summary") or []
-                if isinstance(part, dict) and part.get("type") in {"summary_text", "text"}
-            )
+            summary = openai_responses_reasoning_text(block)
             if summary:
                 normalized.append({"type": "reasoning", "text": summary})
             else:
@@ -1422,6 +1575,7 @@ class OpenAIResponsesClient(AsyncBaseLLMClient):
         instructions, request_items = build_openai_responses_request(
             messages,
             self.conversation_root,
+            model=self.model,
         )
         kwargs = {
             "model": self.model,
@@ -1477,7 +1631,10 @@ class OpenAIResponsesClient(AsyncBaseLLMClient):
                         if event_type in {"response.output_text.delta", "response.refusal.delta"}:
                             if event.delta:
                                 yield {"type": "text", "content": event.delta}
-                        elif event_type == "response.reasoning_summary_text.delta":
+                        elif event_type in {
+                            "response.reasoning_summary_text.delta",
+                            "response.reasoning_text.delta",
+                        }:
                             if event.delta:
                                 yield {"type": "reasoning", "content": event.delta}
                         elif event_type == "response.output_item.added":
@@ -1600,6 +1757,7 @@ class AnthropicMessagesClient(AsyncBaseLLMClient):
         system, request_messages = build_anthropic_request_messages(
             messages,
             self.conversation_root,
+            model=self.model,
         )
         apply_anthropic_cache_breakpoint(request_messages)
         kwargs = {

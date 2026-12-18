@@ -91,3 +91,57 @@ def test_build_live_status_uses_runtime_and_workspace_state(monkeypatch, tmp_pat
     assert status["tokens"]["total"] == 100
     assert status["tokens"]["threshold"] == 10_000
     assert status["tokens"]["usage_percent"] == 1.0
+
+
+def test_build_live_status_exposes_responses_reasoning_length(monkeypatch, tmp_path):
+    from system.models import ModelConfig
+    from utils import memory as memory_module
+
+    model = ModelConfig(
+        base_url="https://example.com",
+        api_key="key",
+        model_id="model-x",
+        message_format="openai_responses",
+    )
+    messages = [
+        {"role": "user", "content": "hello"},
+        {
+            "role": "assistant",
+            "content": "hi",
+            "message_metadata": {
+                "source_format": "openai_responses",
+                "source_model": "model-x",
+                "native_blocks": [{
+                    "type": "reasoning",
+                    "id": "rs_1",
+                    "summary": [],
+                    "content": [{"type": "reasoning_text", "text": "reasoning body"}],
+                }],
+            },
+        },
+    ]
+
+    class Runtime(FakeRuntime):
+        def messages_snapshot(self):
+            return messages
+
+    monkeypatch.setattr(live_status, "get_current_model_config", lambda: model)
+    monkeypatch.setattr(memory_module, "get_current_model_config", lambda: model)
+    monkeypatch.setattr(live_status, "is_plan_mode", lambda: False)
+    monkeypatch.setattr(live_status.paths, "workdir", lambda: tmp_path)
+    monkeypatch.setattr(live_status, "read_memory_records", lambda path: [])
+    monkeypatch.setattr(
+        live_status,
+        "SKILL_LOADER",
+        SimpleNamespace(skills={}, all_skills={}),
+    )
+    monkeypatch.setattr(
+        live_status,
+        "GLOBAL_MCP_MANAGER",
+        SimpleNamespace(get_status_info=dict),
+    )
+    monkeypatch.setattr(live_status, "get_context_token_limit", lambda: 100_000)
+
+    status = live_status.build_live_status(Runtime())
+
+    assert status["tokens"]["breakdown"]["reasoning"] > 0

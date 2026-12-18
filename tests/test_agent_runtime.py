@@ -6,6 +6,7 @@ import pytest
 
 import system.agent_runtime as runtime_module
 from system.agent_runtime import AgentRuntime
+from system.tool_progress import emit_tool_progress
 from system.tool_registry import ToolRegistry
 from utils.conversations import ConversationStore
 from utils.skills import SkillInvocationError
@@ -386,6 +387,107 @@ def test_anthropic_usage_is_normalized_to_total_input(tmp_path):
     assert result.usage["output_tokens"] == 3
 
 
+def test_run_turn_emits_reasoning_delta_with_envelope(tmp_path):
+    events = []
+    runtime = AgentRuntime(
+        store=ConversationStore(tmp_path / "conversations"),
+        registry=ToolRegistry(include_ask_user=False),
+        llm_client_factory=lambda **kwargs: _fake_client(
+            [
+                {"type": "reasoning", "content": "thinking"},
+                _done("ok"),
+            ]
+        ),
+        event_handler=events.append,
+    )
+
+    asyncio.run(runtime.run_turn("hi"))
+
+    reasoning = [event for event in events if event["type"] == "reasoning_delta"]
+    assert len(reasoning) == 1
+    assert reasoning[0]["text"] == "thinking"
+    assert reasoning[0]["seq"] >= 1
+    assert reasoning[0]["ts"].endswith("Z")
+    assert reasoning[0]["turn_id"] == "turn_1"
+    assert [event["type"] for event in events] == [
+        "reasoning_delta",
+        "assistant_done",
+    ]
+
+
+def test_run_turn_emits_usage_event_per_model_request(tmp_path, monkeypatch):
+    events = []
+    client = FakeClient(
+        [
+            [
+                {
+                    "type": "done",
+                    "result": SimpleNamespace(
+                        text="",
+                        tool_calls=[_call("t1", "EchoInjection", {})],
+                        assistant_message={"role": "assistant", "content": None},
+                        usage={
+                            "input_tokens": 100,
+                            "input_tokens_details": {"cached_tokens": 60},
+                            "output_tokens": 5,
+                        },
+                    ),
+                }
+            ],
+            [
+                {
+                    "type": "done",
+                    "result": SimpleNamespace(
+                        text="finished",
+                        tool_calls=[],
+                        assistant_message={
+                            "role": "assistant",
+                            "content": "finished",
+                        },
+                        usage={
+                            "input_tokens": 150,
+                            "input_tokens_details": {"cached_tokens": 120},
+                            "output_tokens": 7,
+                        },
+                    ),
+                }
+            ],
+        ]
+    )
+    runtime = _runtime_with_tool(tmp_path, client, lambda **kwargs: "tool ok", monkeypatch)
+    runtime.event_handler = events.append
+
+    result = asyncio.run(runtime.run_turn("hi"))
+
+    assert result.text == "finished"
+    usage_events = [event for event in events if event["type"] == "usage"]
+    assert len(usage_events) == 2
+    assert usage_events[0]["usage"] == {
+        "input_tokens": 100,
+        "cached_tokens": 60,
+        "cache_creation_tokens": 0,
+        "uncached_input_tokens": 40,
+        "output_tokens": 5,
+    }
+    assert usage_events[0]["cumulative"] == usage_events[0]["usage"]
+    assert usage_events[1]["usage"]["input_tokens"] == 150
+    assert usage_events[1]["cumulative"]["input_tokens"] == 250
+    assert usage_events[1]["cumulative"]["output_tokens"] == 12
+    for event in usage_events:
+        assert event["seq"] >= 1
+        assert event["ts"].endswith("Z")
+        assert event["turn_id"] == "turn_1"
+        assert event["context"]["threshold"] > 0
+        assert event["context"]["total"] >= 0
+        assert event["context"]["usage_percent"] >= 0
+    types = [event["type"] for event in events]
+    assert types.count("assistant_done") == 2
+    assert types.count("usage") == 2
+    assert types.index("usage") > types.index("assistant_done")
+    assert types.index("tool_use") > types.index("usage")
+    assert types.index("tool_result") > types.index("tool_use")
+
+
 def test_headless_prompt_reports_ask_user_available(tmp_path):
     runtime = AgentRuntime(
         store=ConversationStore(tmp_path / "conversations"),
@@ -659,13 +761,20 @@ def _todo_item(
     }
 
 
-def _runtime_with_tool(tmp_path, client, handler, monkeypatch):
+def _runtime_with_tool(
+    tmp_path,
+    client,
+    handler,
+    monkeypatch,
+    *,
+    tool_name="EchoInjection",
+):
     registry = ToolRegistry(include_ask_user=False)
     original_handlers = registry.handlers
 
     def handlers(mcp_handlers):
         handlers_map = original_handlers(mcp_handlers)
-        handlers_map["EchoInjection"] = handler
+        handlers_map[tool_name] = handler
         return handlers_map
 
     monkeypatch.setattr(registry, "handlers", handlers)
@@ -958,3 +1067,238 @@ def test_system_prompt_does_not_embed_project_instructions(tmp_path):
     )
 
     assert "SYSTEM_PROMPT_SECRET" not in runtime._system_prompt()
+
+
+def test_run_turn_emits_tool_status_around_tool_execution(tmp_path, monkeypatch):
+    events = []
+    client = RecordingClient(
+        [_tool_done(_call("t1", "EchoInjection", {})), _done("finished")]
+    )
+    runtime = _runtime_with_tool(
+        tmp_path, client, lambda **kwargs: "tool ok", monkeypatch
+    )
+    runtime.event_handler = events.append
+
+    result = asyncio.run(runtime.run_turn("hi"))
+
+    assert result.text == "finished"
+    types = [event["type"] for event in events]
+    statuses = [event for event in events if event["type"] == "tool_status"]
+    assert [event["status"] for event in statuses] == ["start", "completed"]
+    assert statuses[0]["tool_use_id"] == "t1"
+    assert statuses[0]["name"] == "EchoInjection"
+    assert "elapsed_ms" not in statuses[0]
+    assert statuses[1]["elapsed_ms"] >= 0
+    for event in statuses:
+        assert event["seq"] >= 1
+        assert event["ts"].endswith("Z")
+        assert event["turn_id"] == "turn_1"
+    assert types.index("tool_use") < types.index("tool_status")
+    assert types.index("tool_status") < types.index("tool_result")
+    assert types.count("tool_status") == 2
+    assert types.index("tool_result") < types.index("tool_status", types.index("tool_status") + 1)
+
+
+def test_run_turn_emits_error_tool_status_for_failed_tool(tmp_path, monkeypatch):
+    events = []
+    client = RecordingClient(
+        [_tool_done(_call("t1", "EchoInjection", {})), _done("finished")]
+    )
+    runtime = _runtime_with_tool(
+        tmp_path, client, lambda **kwargs: "Error: boom", monkeypatch
+    )
+    runtime.event_handler = events.append
+
+    asyncio.run(runtime.run_turn("hi"))
+
+    statuses = [event for event in events if event["type"] == "tool_status"]
+    assert [event["status"] for event in statuses] == ["start", "error"]
+    assert statuses[1]["elapsed_ms"] >= 0
+
+
+def test_run_turn_emits_tool_progress_from_handler(tmp_path, monkeypatch):
+    events = []
+
+    def handler(**kwargs):
+        emit_tool_progress("line 1\n")
+        emit_tool_progress("line 2\n")
+        return "tool ok"
+
+    client = RecordingClient(
+        [_tool_done(_call("t1", "EchoInjection", {})), _done("finished")]
+    )
+    runtime = _runtime_with_tool(tmp_path, client, handler, monkeypatch)
+    runtime.event_handler = events.append
+
+    result = asyncio.run(runtime.run_turn("hi"))
+
+    assert result.text == "finished"
+    progress = [event for event in events if event["type"] == "tool_progress"]
+    assert progress
+    assert "".join(event["output_delta"] for event in progress) == "line 1\nline 2\n"
+    for event in progress:
+        assert event["tool_use_id"] == "t1"
+        assert event["name"] == "EchoInjection"
+        assert event["seq"] >= 1
+        assert event["ts"].endswith("Z")
+        assert event["turn_id"] == "turn_1"
+    types = [event["type"] for event in events]
+    assert types.index("tool_status") < types.index("tool_progress")
+    assert types.index("tool_progress") < types.index("tool_result")
+
+
+def test_run_turn_emits_task_update_after_task_mutation(tmp_path, monkeypatch):
+    events = []
+    table = {
+        "rows": [
+            {"id": "1", "subject": "Plan", "status": "completed", "depend_on": []},
+            {"id": "2", "subject": "Build", "status": "pending", "depend_on": ["1"]},
+        ]
+    }
+    monkeypatch.setattr(
+        runtime_module.tasks_module.TASK_MANAGER,
+        "get_task_table",
+        lambda **kwargs: table,
+    )
+    client = RecordingClient(
+        [
+            _tool_done(
+                _call(
+                    "t1",
+                    "CreateTasks",
+                    {"tasks": [{"subject": "Plan"}]},
+                )
+            ),
+            _done("finished"),
+        ]
+    )
+    runtime = _runtime_with_tool(
+        tmp_path,
+        client,
+        lambda **kwargs: "Task #1 created",
+        monkeypatch,
+        tool_name="CreateTasks",
+    )
+    runtime.event_handler = events.append
+
+    result = asyncio.run(runtime.run_turn("hi"))
+
+    assert result.text == "finished"
+    updates = [event for event in events if event["type"] == "task_update"]
+    assert updates == [
+        {
+            "type": "task_update",
+            "tasks": [
+                {
+                    "task_id": "1",
+                    "subject": "Plan",
+                    "status": "completed",
+                    "depend_on": [],
+                },
+                {
+                    "task_id": "2",
+                    "subject": "Build",
+                    "status": "pending",
+                    "depend_on": ["1"],
+                },
+            ],
+            "seq": updates[0]["seq"],
+            "ts": updates[0]["ts"],
+            "turn_id": "turn_1",
+        }
+    ]
+    types = [event["type"] for event in events]
+    assert types.index("tool_status") < types.index("task_update")
+    assert types.index("tool_result") < types.index("task_update")
+
+
+def test_run_turn_skips_task_update_for_other_tools_and_failed_tasks(
+    tmp_path, monkeypatch
+):
+    events = []
+    client = RecordingClient(
+        [
+            _tool_done(_call("t1", "EchoInjection", {})),
+            _tool_done(
+                _call("t2", "CreateTasks", {"tasks": [{"subject": "Plan"}]})
+            ),
+            _done("finished"),
+        ]
+    )
+    registry = ToolRegistry(include_ask_user=False)
+    original_handlers = registry.handlers
+
+    def handlers(mcp_handlers):
+        handlers_map = original_handlers(mcp_handlers)
+        handlers_map["EchoInjection"] = lambda **kwargs: "ok"
+        handlers_map["CreateTasks"] = lambda **kwargs: "Error: invalid task"
+        return handlers_map
+
+    monkeypatch.setattr(registry, "handlers", handlers)
+    monkeypatch.setattr(
+        runtime_module.tasks_module.TASK_MANAGER,
+        "get_task_table",
+        lambda **kwargs: pytest.fail("task_update must not read the task table"),
+    )
+    runtime = AgentRuntime(
+        store=ConversationStore(tmp_path / "conversations"),
+        registry=registry,
+        llm_client_factory=lambda **kwargs: client,
+        event_handler=events.append,
+    )
+
+    asyncio.run(runtime.run_turn("hi"))
+
+    assert [event for event in events if event["type"] == "task_update"] == []
+
+
+def test_run_turn_heartbeat_only_emitted_at_progress_points(
+    tmp_path, monkeypatch
+):
+    events = []
+    monkeypatch.setattr(runtime_module, "_HEARTBEAT_INTERVAL", 0.0)
+    runtime = AgentRuntime(
+        store=ConversationStore(tmp_path / "conversations"),
+        registry=ToolRegistry(include_ask_user=False),
+        llm_client_factory=lambda **kwargs: _fake_client(
+            [
+                {"type": "text", "content": "hello"},
+                _done("hello"),
+            ]
+        ),
+        event_handler=events.append,
+    )
+
+    asyncio.run(runtime.run_turn("hi"))
+
+    heartbeats = [event for event in events if event["type"] == "heartbeat"]
+    assert [event["phase"] for event in heartbeats] == [
+        "model_stream",
+        "model_request",
+    ]
+    for event in heartbeats:
+        assert event["tool_name"] is None
+        assert event["elapsed_ms"] >= 0
+        assert event["busy"] is True
+        assert event["seq"] >= 1
+        assert event["ts"].endswith("Z")
+        assert event["turn_id"] == "turn_1"
+
+
+def test_run_turn_heartbeat_is_throttled_by_default(tmp_path):
+    events = []
+    runtime = AgentRuntime(
+        store=ConversationStore(tmp_path / "conversations"),
+        registry=ToolRegistry(include_ask_user=False),
+        llm_client_factory=lambda **kwargs: _fake_client(
+            [
+                {"type": "text", "content": "hello"},
+                _done("hello"),
+            ]
+        ),
+        event_handler=events.append,
+    )
+
+    asyncio.run(runtime.run_turn("hi"))
+
+    assert [event["type"] for event in events] == ["text_delta", "assistant_done"]

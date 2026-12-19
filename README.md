@@ -1003,6 +1003,22 @@ printf '%s\n' \
 - 该字段优先于 `content` 中的 `/skill-name` 文本；显式字段也不受内置命令名保留限制。
 - 纯文本输入模式不支持该字段；`system/init` 的 `capabilities.skill_load_channel` 为 `stream-json-skill-load-v1` 时表示支持。
 
+结构化图片输入（image blocks，仅 `--input-format stream-json`）：
+
+user 消息的 `content` 可以是 block 数组，除文本块外支持本地图片路径块：
+
+```bash
+printf '%s\n' \
+  '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"对比这两张截图"},{"type":"image","path":"/workspace/.oneteam/attachments/att_xxx/one.png","filename":"one.png","media_type":"image/png"}]}}' \
+  | python3.13 main.py --input-format stream-json --output-format stream-json
+```
+
+- `type` 与 `path` 必填；`filename` 可选（默认取 `path` 的文件名），`media_type` 可选（按图片魔数识别；若传入必须与实际内容一致）。支持 `gif`/`jpeg`/`png`/`webp`，文件名扩展名必须与实际类型一致。
+- `path` 支持绝对路径或相对当前工作目录的路径；必须是存在的普通文件，拒绝符号链接。MakeCode 读取后复制到当前会话的 `attachments/` 目录，对话消息只保存 canonical image block（`attachment_id`、`filename`、`media_type`），外部路径不会写入会话文件；后续轮次及 `--load` 恢复都会继续携带已输入的图片。
+- 单条消息最多 4 张图片；单图解码后不超过 10 MiB，单条消息图片总大小不超过 20 MiB。校验失败会输出 `error` 事件并跳过该轮，不会写入附件或启动 Turn。
+- 图片会按原生多模态内容传给当前模型（OpenAI Chat 的 `image_url`、OpenAI Responses 的 `input_image`、Anthropic 的 `image`）；MakeCode 不检测模型是否支持 vision，模型不支持时由上游返回错误。`UnderstandImage` 保持不变，仅用于 Agent 主动读取本地路径或 URL 图片。
+- 与 `load_skill` 同时使用时保留图片块，并在 content 前拼接 Skill 文本块；`system/init` 的 `capabilities.image_input_channel` 为 `stream-json-image-input-v1` 时表示支持该能力；纯文本输入与 `-p` 单轮不支持图片块。
+
 也可以直接使用纯文本逐行输入，每行是一轮：
 
 ```bash
@@ -1030,6 +1046,7 @@ printf '第一轮：记住暗号 7391\n第二轮：暗号是什么？\n' \
     "notification_channel": "stream-json-notification-v1",
     "status_channel": "stream-json-status-v1",
     "skill_load_channel": "stream-json-skill-load-v1",
+    "image_input_channel": "stream-json-image-input-v1",
     "reasoning_channel": "stream-json-reasoning-v1",
     "usage_channel": "stream-json-usage-v1",
     "tool_status_channel": "stream-json-tool-status-v1",
@@ -1200,7 +1217,7 @@ headless 每轮请求前会执行与 TUI 相同的两层上下文压缩，并通
 - 不提供 `--max-budget-usd`、`--max-turns`、`--max-tokens`，模型预算默认不设上限。
 - headless 不经过 TUI 斜杠命令层，`/skill` 等交互命令不会展开；需要显式加载 Skill 时使用 JSON 输入的 `load_skill` 字段。
 - `DelegateTasks`（发起子代理）在 headless 下完全禁止：不注册、不可调用；`AskUser` 在存在交互通道时自动注册，无通道时不注册。需要执行的任务由 Orchestrator 直接完成。
-- `--input-format stream-json` 目前只处理文本内容块。
+- `--input-format stream-json` 支持文本内容块与本地路径图片块（见“结构化图片输入”）；不支持 base64/远程 URL 图片块。
 - `load_skill` 每条消息只能指定一个 Skill；需要依次加载多个 Skill 时请分成多轮发送。
 - 运行期通知注入仅支持 `--input-format stream-json`；交互模式继续使用 `Ctrl+G` 临时指令。
 

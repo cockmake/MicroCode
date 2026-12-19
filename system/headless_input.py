@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import mimetypes
 import sys
 import threading
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from system.agent_runtime import AgentRuntime, TurnResult
@@ -18,9 +20,127 @@ from system.stream_cancel import (
     start_cancel_listener,
     stop_cancel_listener,
 )
+from utils import paths
 from utils.skills import SkillInvocationError
+from utils.vision import (
+    SUPPORTED_IMAGE_TYPES,
+    image_media_type_from_bytes,
+    store_image_bytes_attachment,
+)
 
 _EOF = object()
+_MAX_IMAGE_COUNT = 4
+_MAX_IMAGE_BYTES = 10 * 1024 * 1024
+_MAX_TOTAL_IMAGE_BYTES = 20 * 1024 * 1024
+
+
+def _load_stream_image(block: dict[str, Any], index: int) -> dict[str, Any]:
+    raw_path = block.get("path")
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        raise ValueError(f"第 {index} 张图片缺少有效的 path。")
+    candidate = Path(raw_path)
+    if not candidate.is_absolute():
+        candidate = paths.workdir() / candidate
+    if candidate.is_symlink():
+        raise ValueError(f"第 {index} 张图片路径不能是符号链接: {raw_path}")
+    try:
+        resolved = candidate.resolve(strict=True)
+    except (OSError, RuntimeError):
+        raise ValueError(f"第 {index} 张图片文件不存在: {raw_path}") from None
+    if not resolved.is_file():
+        raise ValueError(f"第 {index} 张图片路径不是普通文件: {raw_path}")
+    try:
+        size = resolved.stat().st_size
+    except OSError as exc:
+        raise ValueError(f"第 {index} 张图片无法读取: {raw_path}") from exc
+    if size <= 0:
+        raise ValueError(f"第 {index} 张图片文件为空: {raw_path}")
+    if size > _MAX_IMAGE_BYTES:
+        raise ValueError(
+            f"第 {index} 张图片超过单图上限 {_MAX_IMAGE_BYTES} 字节: {raw_path}"
+        )
+    try:
+        data = resolved.read_bytes()
+    except OSError as exc:
+        raise ValueError(f"第 {index} 张图片无法读取: {raw_path}") from exc
+    if len(data) > _MAX_IMAGE_BYTES:
+        raise ValueError(
+            f"第 {index} 张图片超过单图上限 {_MAX_IMAGE_BYTES} 字节: {raw_path}"
+        )
+    actual_media_type = image_media_type_from_bytes(data)
+    if actual_media_type not in SUPPORTED_IMAGE_TYPES:
+        raise ValueError(
+            f"第 {index} 张图片格式不受支持（仅支持 gif/jpeg/png/webp）: {raw_path}"
+        )
+    declared_media_type = block.get("media_type")
+    if declared_media_type is not None:
+        if (
+            not isinstance(declared_media_type, str)
+            or declared_media_type not in SUPPORTED_IMAGE_TYPES
+        ):
+            raise ValueError(
+                f"第 {index} 张图片的 media_type 无效: {declared_media_type!r}"
+            )
+        if declared_media_type != actual_media_type:
+            raise ValueError(
+                f"第 {index} 张图片的 media_type 与实际图片类型不一致: {raw_path}"
+            )
+    raw_filename = block.get("filename")
+    if raw_filename is None:
+        filename = Path(raw_path).name
+    elif isinstance(raw_filename, str):
+        filename = raw_filename
+    else:
+        raise ValueError(f"第 {index} 张图片的 filename 无效: {raw_filename!r}")
+    if (
+        not filename
+        or not filename.strip()
+        or filename in {".", ".."}
+        or "/" in filename
+        or "\\" in filename
+        or Path(filename).name != filename
+    ):
+        raise ValueError(f"第 {index} 张图片的 filename 无效: {filename!r}")
+    guessed_media_type, _ = mimetypes.guess_type(filename)
+    if guessed_media_type != actual_media_type:
+        raise ValueError(
+            f"第 {index} 张图片的文件扩展名与图片类型不一致: {filename}"
+        )
+    return {
+        "filename": filename,
+        "media_type": actual_media_type,
+        "data": data,
+    }
+
+
+def _parse_user_content(message: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
+    content = message.get("content")
+    if isinstance(content, str):
+        return content.strip(), []
+    if not isinstance(content, list):
+        return "", []
+    text_parts: list[str] = []
+    images: list[dict[str, Any]] = []
+    total_bytes = 0
+    for block in content:
+        if not isinstance(block, dict):
+            continue
+        block_type = block.get("type")
+        if block_type == "text":
+            text = block.get("text")
+            if isinstance(text, str) and text:
+                text_parts.append(text)
+        elif block_type == "image":
+            if len(images) >= _MAX_IMAGE_COUNT:
+                raise ValueError(f"单条消息最多支持 {_MAX_IMAGE_COUNT} 张图片。")
+            image = _load_stream_image(block, len(images) + 1)
+            total_bytes += len(image["data"])
+            if total_bytes > _MAX_TOTAL_IMAGE_BYTES:
+                raise ValueError(
+                    f"单条消息图片总大小超过上限 {_MAX_TOTAL_IMAGE_BYTES} 字节。"
+                )
+            images.append(image)
+    return "\n".join(text_parts).strip(), images
 
 
 class StreamJsonInputLoop:
@@ -58,9 +178,14 @@ class StreamJsonInputLoop:
             raw_message = message
             raw_skill_name = message.get("load_skill")
             skill_name = raw_skill_name if isinstance(raw_skill_name, str) else None
-            query = self._query_text(message)
-            if not query and skill_name is None:
-                self._emit_error("用户消息没有可用的文本内容。")
+            try:
+                query, image_inputs = _parse_user_content(message)
+                image_blocks = self._store_user_images(image_inputs)
+            except ValueError as exc:
+                self._emit_error(str(exc))
+                continue
+            if not query and not image_blocks and skill_name is None:
+                self._emit_error("用户消息没有可用的文本或图片内容。")
                 continue
             if self.replay_user_messages and self.writer is not None:
                 self.writer.write_user_message(raw_message)
@@ -69,23 +194,64 @@ class StreamJsonInputLoop:
                 if self.stop_event is not None and self.stop_event.is_set():
                     return exit_code
                 if skill_name is None:
-                    result = await self.runtime.run_turn(query)
+                    result = await self._run_turn(query, images=image_blocks)
                 else:
                     try:
-                        result = await self.runtime.run_turn(
+                        result = await self._run_turn(
                             query,
                             skill_name=skill_name,
+                            images=image_blocks,
                         )
                     except SkillInvocationError:
-                        result = await self.runtime.run_turn(
+                        result = await self._run_turn(
                             f"The skill '{skill_name}' was not loaded successfully."
-                            f"\n\n{query}"
+                            f"\n\n{query}",
+                            images=image_blocks,
                         )
             finally:
                 stop_cancel_listener()
             turn_exit_code = self._emit_result(result)
             if turn_exit_code != 0:
                 exit_code = turn_exit_code
+
+    async def _run_turn(
+        self,
+        query: str,
+        *,
+        skill_name: str | None = None,
+        images: list[dict[str, Any]] | None = None,
+    ) -> TurnResult:
+        kwargs: dict[str, Any] = {}
+        if skill_name is not None:
+            kwargs["skill_name"] = skill_name
+        if images:
+            kwargs["images"] = images
+        return await self.runtime.run_turn(query, **kwargs)
+
+    def _store_user_images(
+        self,
+        images: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        if not images:
+            return []
+        store = getattr(self.runtime, "store", None)
+        if store is None:
+            raise ValueError("当前会话无法保存图片附件。")
+        root = getattr(store, "active_root", None)
+        if root is None:
+            try:
+                root = store.ensure_active().parent
+            except Exception as exc:
+                raise ValueError(f"当前会话无法保存图片附件: {exc}") from exc
+        return [
+            store_image_bytes_attachment(
+                root,
+                image["data"],
+                image["filename"],
+                image["media_type"],
+            )
+            for image in images
+        ]
 
     def _emit_result(self, result: TurnResult) -> int:
         if self.writer is not None:
@@ -232,19 +398,7 @@ class StreamJsonInputLoop:
 
     @staticmethod
     def _query_text(message: dict[str, Any]) -> str:
-        content = message.get("content")
-        if isinstance(content, str):
-            return content.strip()
-        if isinstance(content, list):
-            parts = [
-                block.get("text", "")
-                for block in content
-                if isinstance(block, dict)
-                and block.get("type") == "text"
-                and block.get("text")
-            ]
-            return "\n".join(parts).strip()
-        return ""
+        return _parse_user_content(message)[0]
 
 
 class TextInputLoop(StreamJsonInputLoop):

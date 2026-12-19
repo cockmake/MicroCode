@@ -68,6 +68,7 @@ from utils.tool_validation import (
     parse_tool_arguments,
     validate_builtin_tool_arguments,
 )
+from utils.vision import image_placeholder_text
 
 logger = logging.getLogger(__name__)
 
@@ -101,6 +102,14 @@ class _PendingInjection:
 
 def _xml_text(value: str) -> str:
     return html.escape(value, quote=False)
+
+
+def _user_message_display_content(
+    query: str,
+    images: list[dict[str, Any]],
+) -> str:
+    placeholders = [image_placeholder_text(block) for block in images]
+    return " ".join(part for part in (query, *placeholders) if part)
 
 
 def _xml_attr(value: str) -> str:
@@ -1027,6 +1036,7 @@ class AgentRuntime:
         query: str,
         *,
         skill_name: str | None = None,
+        images: list[dict[str, Any]] | None = None,
     ) -> TurnResult:
         started = time.perf_counter()
         self._turn_injected_ids = set()
@@ -1045,9 +1055,28 @@ class AgentRuntime:
             self._current_turn_id = f"turn_{self._turn_counter}"
             self._turn_started_at = time.perf_counter()
             self._last_heartbeat_at = self._turn_started_at
+            image_blocks = list(images or [])
             if skill_name is None:
                 recall_query = query
-                self.messages.append({"role": "user", "content": query})
+                if image_blocks:
+                    content: list[dict[str, Any]] = []
+                    if query:
+                        content.append({"type": "text", "text": query})
+                    content.extend(image_blocks)
+                    self.messages.append(
+                        {
+                            "role": "user",
+                            "content": content,
+                            "message_metadata": {
+                                "display_content": _user_message_display_content(
+                                    query,
+                                    image_blocks,
+                                ),
+                            },
+                        }
+                    )
+                else:
+                    self.messages.append({"role": "user", "content": query})
             else:
                 try:
                     rendered = SKILL_LOADER.render_user_invocation(skill_name)
@@ -1056,17 +1085,37 @@ class AgentRuntime:
                         f"The skill '{skill_name}' was not loaded successfully."
                     )
                 recall_query = query.strip() or f"/{skill_name}"
-                self.messages.append(
-                    {
-                        "role": "user",
-                        "content": f"{rendered}\n\nUser: {recall_query}",
-                        "message_metadata": {
-                            "display_content": recall_query,
-                            "skill_command": True,
-                            "skill_name": skill_name,
-                        },
-                    }
-                )
+                skill_text = f"{rendered}\n\nUser: {recall_query}"
+                if image_blocks:
+                    self.messages.append(
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": skill_text},
+                                *image_blocks,
+                            ],
+                            "message_metadata": {
+                                "display_content": _user_message_display_content(
+                                    recall_query,
+                                    image_blocks,
+                                ),
+                                "skill_command": True,
+                                "skill_name": skill_name,
+                            },
+                        }
+                    )
+                else:
+                    self.messages.append(
+                        {
+                            "role": "user",
+                            "content": skill_text,
+                            "message_metadata": {
+                                "display_content": recall_query,
+                                "skill_command": True,
+                                "skill_name": skill_name,
+                            },
+                        }
+                    )
             client = self.llm_client_factory(
                 conversation_root=self.store.active_root,
             )
@@ -1088,7 +1137,8 @@ class AgentRuntime:
             self._prepare_messages(definitions)
             if any(message.get("role") == "user" for message in self.messages):
                 await self._compact(definitions)
-            await self._recall(recall_query)
+            if recall_query:
+                await self._recall(recall_query)
             inject_project_instructions(self.messages, paths.workdir())
             text, cancelled = await self._agent_loop(client, definitions)
             self._save()

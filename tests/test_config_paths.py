@@ -368,6 +368,7 @@ def test_system_init_reports_config_paths_and_capabilities(
         "notification_channel": "stream-json-notification-v1",
         "status_channel": "stream-json-status-v1",
         "skill_load_channel": "stream-json-skill-load-v1",
+        "image_input_channel": "stream-json-image-input-v1",
         "reasoning_channel": "stream-json-reasoning-v1",
         "usage_channel": "stream-json-usage-v1",
         "tool_status_channel": "stream-json-tool-status-v1",

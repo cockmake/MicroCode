@@ -196,6 +196,48 @@ def test_run_turn_falls_back_when_skill_cannot_load(tmp_path, monkeypatch):
     assert runtime.is_turn_active() is False
 
 
+def test_run_turn_prepends_skill_text_before_image_blocks(tmp_path, monkeypatch):
+    from utils.vision import store_image_bytes_attachment
+
+    store = ConversationStore(tmp_path / "conversations")
+    store.create()
+    assert store.active_root is not None
+    image_block = store_image_bytes_attachment(
+        store.active_root,
+        b"\x89PNG\r\n\x1a\nimage",
+        "shot.png",
+        "image/png",
+    )
+    monkeypatch.setattr(
+        runtime_module.SKILL_LOADER,
+        "render_user_invocation",
+        lambda name: f'<skill name="{name}">\nBODY\n</skill>',
+    )
+    runtime = AgentRuntime(
+        store=store,
+        registry=ToolRegistry(include_ask_user=False),
+        llm_client_factory=lambda **kwargs: _fake_client([_done("ok")]),
+    )
+
+    result = asyncio.run(runtime.run_turn("look", skill_name="demo", images=[image_block]))
+
+    user_message = next(
+        message for message in result.messages if message.get("role") == "user"
+    )
+    assert user_message["content"] == [
+        {
+            "type": "text",
+            "text": '<skill name="demo">\nBODY\n</skill>\n\nUser: look',
+        },
+        image_block,
+    ]
+    assert user_message["message_metadata"]["skill_command"] is True
+    assert user_message["message_metadata"]["skill_name"] == "demo"
+    assert user_message["message_metadata"]["display_content"] == (
+        "look [图片：shot.png]"
+    )
+
+
 def test_run_turn_reports_missing_model(tmp_path):
     store = ConversationStore(tmp_path / "conversations")
     runtime = AgentRuntime(

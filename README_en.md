@@ -1030,6 +1030,22 @@ printf '%s\n' \
 - The field takes precedence over any `/skill-name` text in `content`, and is not blocked by reserved built-in command names.
 - Plain-text input does not support the field; `capabilities.skill_load_channel` in `system/init` is `stream-json-skill-load-v1` when it is available.
 
+Structured image input (image blocks, `--input-format stream-json` only):
+
+A user message `content` may be a block array containing text blocks and local image path blocks:
+
+```bash
+printf '%s\n' \
+  '{"type":"user","message":{"role":"user","content":[{"type":"text","text":"Compare these two screenshots"},{"type":"image","path":"/workspace/.oneteam/attachments/att_xxx/one.png","filename":"one.png","media_type":"image/png"}]}}' \
+  | python3.13 main.py --input-format stream-json --output-format stream-json
+```
+
+- `type` and `path` are required. `filename` is optional (defaults to the `path` basename) and `media_type` is optional (detected from the image magic bytes; if supplied it must match the actual content). Supported types are `gif`/`jpeg`/`png`/`webp`; the filename extension must match the actual type.
+- `path` may be absolute or relative to the current workdir, and must point to an existing regular file; symlinks are rejected. MakeCode copies the bytes into the active conversation's `attachments/` directory and stores only a canonical image block (`attachment_id`, `filename`, `media_type`) in the conversation message, so the external path is not persisted; later turns and `--load` restoration keep including previously sent images.
+- At most 4 images per message; each decoded image must be ≤ 10 MiB and the total per message ≤ 20 MiB. Validation failures emit an `error` event and skip the turn without storing attachments or starting a turn.
+- Images are sent as native multimodal content to the current model (OpenAI Chat `image_url`, OpenAI Responses `input_image`, Anthropic `image`). MakeCode does not detect whether the model supports vision; unsupported models surface the upstream error. `UnderstandImage` is unchanged and remains for the agent to actively inspect local paths or URLs.
+- When combined with `load_skill`, image blocks are preserved and the skill text block is prepended to the content; `system/init.capabilities.image_input_channel` is `stream-json-image-input-v1` when supported. Plain-text input and one-shot `-p` do not support image blocks.
+
 Plain-text persistent mode is also available: explicitly passing `--input-format text` without `-p` treats every stdin line as one turn.
 
 ```bash
@@ -1057,6 +1073,7 @@ After a successful headless startup (single-turn `-p` or persistent mode, regard
     "notification_channel": "stream-json-notification-v1",
     "status_channel": "stream-json-status-v1",
     "skill_load_channel": "stream-json-skill-load-v1",
+    "image_input_channel": "stream-json-image-input-v1",
     "reasoning_channel": "stream-json-reasoning-v1",
     "usage_channel": "stream-json-usage-v1",
     "tool_status_channel": "stream-json-tool-status-v1",
@@ -1227,7 +1244,7 @@ Current limitations:
 - `--max-budget-usd`, `--max-turns`, and `--max-tokens` are intentionally not supported; model budgets are unlimited.
 - Headless mode bypasses the TUI slash-command layer, so commands such as `/skill` are not expanded; use the JSON input `load_skill` field for explicit skill loading.
 - `DelegateTasks` (sub-agent spawning) is completely disabled in headless mode: it is neither registered nor callable. `AskUser` is registered automatically when an interaction channel exists and omitted otherwise. Work is executed directly by the Orchestrator.
-- `--input-format stream-json` currently accepts text content blocks only.
+- `--input-format stream-json` accepts text content blocks and local-path image blocks (see "Structured image input"); base64 and remote-URL image blocks are not supported.
 - `load_skill` accepts one skill per message; send multiple turns to load more than one.
 - Runtime notification injection is available only with `--input-format stream-json`; interactive mode keeps using the `Ctrl+G` temporary instruction.
 

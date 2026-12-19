@@ -344,7 +344,26 @@ class AgentRuntime:
         return list(self.messages)
 
     def tool_definitions_snapshot(self) -> list[dict[str, Any]]:
-        return list(self._definitions)
+        if self._turn_active and self._definitions:
+            return list(self._definitions)
+        try:
+            return self._build_tool_definitions()
+        except Exception:
+            return list(self._definitions)
+
+    def _build_tool_definitions(
+        self,
+        *,
+        mcp_tools: list[dict[str, Any]] | None = None,
+        llm_client: Any = None,
+    ) -> list[dict[str, Any]]:
+        if mcp_tools is None:
+            mcp_tools = GLOBAL_MCP_MANAGER.get_tools()
+        return self.registry.definitions(
+            mcp_tools=mcp_tools,
+            llm_client=llm_client,
+            plan_mode=self.plan_mode or is_plan_mode(),
+        )
 
     def is_turn_active(self) -> bool:
         return self._turn_active
@@ -1054,10 +1073,9 @@ class AgentRuntime:
             if client is None:
                 return self._result("", is_error=True, error="No model configured", started=started)
             mcp_tools, mcp_handlers = GLOBAL_MCP_MANAGER.get_registry_snapshot()
-            definitions = self.registry.definitions(
+            definitions = self._build_tool_definitions(
                 mcp_tools=mcp_tools,
                 llm_client=client,
-                plan_mode=self.plan_mode or is_plan_mode(),
             )
             self._definitions = definitions
             self._handlers = self.registry.handlers(mcp_handlers)

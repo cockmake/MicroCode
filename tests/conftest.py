@@ -38,7 +38,6 @@ def isolate_memory_config(tmp_path, monkeypatch):
             "partial_compact_threshold": memory.DEFAULT_PARTIAL_COMPACT_THRESHOLD,
             "tool_output_compact_tokens": memory.DEFAULT_TOOL_OUTPUT_COMPACT_TOKENS,
             "partial_compact_min_percent": memory.DEFAULT_PARTIAL_COMPACT_MIN_PERCENT,
-            "partial_compact_max_percent": memory.DEFAULT_PARTIAL_COMPACT_MAX_PERCENT,
         }),
         encoding="utf-8",
     )

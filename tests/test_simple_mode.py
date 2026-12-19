@@ -1,6 +1,5 @@
 import asyncio
 import os
-import threading
 import time
 from io import StringIO
 from types import SimpleNamespace
@@ -193,33 +192,35 @@ def test_renderer_skips_status_updates_while_foreground_input_is_active():
     assert "⏳ 运行中… 10s" in output.getvalue()
 
 
-def test_simple_status_ticker_emits_elapsed_updates(monkeypatch):
+def test_update_simple_request_elapsed_title_shows_cumulative_seconds(monkeypatch):
     import main as main_module
 
     captured = []
-    done = threading.Event()
-
-    def fake_post(region, payload=None, **kwargs):
-        captured.append((region, payload))
-        done.set()
-
-    monkeypatch.setattr(main_module, "post_tui", fake_post)
-    monkeypatch.setattr(main_module, "_SIMPLE_STATUS_TICK_INTERVAL", 0.01)
-    stop = threading.Event()
-    thread = threading.Thread(
-        target=main_module._simple_status_ticker,
-        args=(time.perf_counter(), stop),
-        daemon=True,
+    monkeypatch.setattr(main_module.cli_module, "SIMPLE_MODE", True)
+    monkeypatch.setattr(
+        main_module,
+        "_update_terminal_title",
+        lambda **kwargs: captured.append(kwargs),
     )
-    thread.start()
-    try:
-        assert done.wait(2.0)
-    finally:
-        stop.set()
-        thread.join(timeout=2.0)
+    monkeypatch.setattr(
+        main_module,
+        "_simple_turn_started_at",
+        time.perf_counter() - 12.2,
+    )
 
-    assert captured[0][0] == TuiRegion.STATUS
-    assert "运行中" in captured[0][1]
+    main_module._update_simple_request_elapsed_title()
+    assert len(captured) == 1
+    assert captured[0]["running"] is True
+    assert captured[0]["elapsed_seconds"] == 12
+
+    captured.clear()
+    monkeypatch.setattr(main_module, "_simple_turn_started_at", None)
+    main_module._update_simple_request_elapsed_title()
+    monkeypatch.setattr(main_module, "_simple_turn_started_at", time.perf_counter() - 12.2)
+    monkeypatch.setattr(main_module.cli_module, "SIMPLE_MODE", False)
+    main_module._update_simple_request_elapsed_title()
+
+    assert captured == []
 
 
 def test_simple_turn_summary_reports_duration_tokens_and_context(monkeypatch):
@@ -607,7 +608,6 @@ def test_manage_memory_config_collects_valid_values(monkeypatch):
         "partial_compact_threshold": 85,
         "tool_output_compact_tokens": 2000,
         "partial_compact_min_percent": 40,
-        "partial_compact_max_percent": 70,
         "memory_recall_window_size": 3,
         "memory_pre_recall": True,
         "memory_recall_model_key": None,
@@ -615,7 +615,7 @@ def test_manage_memory_config_collects_valid_values(monkeypatch):
     }
     _feed_inputs(
         monkeypatch,
-        ["100", "20", "50", "80", "1000", "30", "60", "2", "n"],
+        ["100", "20", "50", "80", "1000", "30", "2", "n"],
     )
 
     result = simple_management.manage_memory_config(renderer, values, None)
@@ -625,7 +625,6 @@ def test_manage_memory_config_collects_valid_values(monkeypatch):
     assert result["partial_compact_threshold"] == 80
     assert result["tool_output_compact_tokens"] == 1000
     assert result["partial_compact_min_percent"] == 30
-    assert result["partial_compact_max_percent"] == 60
     assert result["memory_pre_recall"] is False
 
 
@@ -722,6 +721,25 @@ def test_update_terminal_title_marks_running_state_without_title(monkeypatch):
     main._update_terminal_title(running=True)
 
     assert captured == ["⏳ MakeCode"]
+
+
+def test_update_terminal_title_includes_elapsed_seconds_when_running(monkeypatch):
+    import main
+
+    monkeypatch.setattr(main, "_get_current_conversation_title", lambda: "Demo")
+    monkeypatch.setattr(main, "_terminal_title_supported", lambda: True)
+    captured = []
+    monkeypatch.setattr(main, "set_terminal_title", captured.append)
+
+    main._update_terminal_title(running=True, elapsed_seconds=12)
+    main._update_terminal_title(running=True, elapsed_seconds=0)
+    main._update_terminal_title()
+
+    assert captured == [
+        "⏳ 12s · MakeCode · Demo",
+        "⏳ 0s · MakeCode · Demo",
+        "MakeCode · Demo",
+    ]
 
 
 def test_interactive_choose_navigates_with_arrow_keys():

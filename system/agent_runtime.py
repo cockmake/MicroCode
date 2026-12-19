@@ -624,7 +624,11 @@ class AgentRuntime:
             tokens_before=initial_context_tokens,
             threshold_percent=tool_output_threshold,
         )
-        changed = compact_tool_outputs(self.messages)
+        changed = compact_tool_outputs(
+            self.messages,
+            context_token_limit=context_token_limit,
+            current_context_tokens=initial_context_tokens,
+        )
         tokens_after = (
             estimate_tokens(self.messages, tools_definition=definitions)
             if changed

@@ -627,7 +627,6 @@ _MEMORY_CONFIG_FIELDS = (
     ("partial_compact_threshold", "第二层局部压缩阈值（%）"),
     ("tool_output_compact_tokens", "第一层压缩后保留总 tokens（偶数）"),
     ("partial_compact_min_percent", "第二层可压缩落点下限（%）"),
-    ("partial_compact_max_percent", "第二层可压缩落点上限（%）"),
     ("memory_recall_window_size", "记忆召回抑制窗口大小"),
 )
 
@@ -684,13 +683,8 @@ def manage_memory_config(
         ):
             renderer.notice("压缩阈值必须满足 0 < 第一层阈值 < 第二层阈值 < 100。")
             continue
-        if not (
-            0
-            < result["partial_compact_min_percent"]
-            < result["partial_compact_max_percent"]
-            < 100
-        ):
-            renderer.notice("第二层可压缩落点必须满足 0 < 下限 < 上限 < 100。")
+        if not 0 < result["partial_compact_min_percent"] < 100:
+            renderer.notice("第二层可压缩落点下限必须满足 0 < 下限 < 100。")
             continue
         break
 

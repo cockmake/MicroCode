@@ -70,7 +70,6 @@ DEFAULT_TOOL_OUTPUT_COMPACT_THRESHOLD = 75
 DEFAULT_PARTIAL_COMPACT_THRESHOLD = 90
 DEFAULT_TOOL_OUTPUT_COMPACT_TOKENS = 1500
 DEFAULT_PARTIAL_COMPACT_MIN_PERCENT = 70
-DEFAULT_PARTIAL_COMPACT_MAX_PERCENT = 99
 TOOL_OUTPUT_COMPACT_MARKER = "\n\n...[该工具执行结果已被压缩 {omitted_tokens} tokens]...\n\n"
 _TOOL_OUTPUT_COMPACT_MARKER_PATTERN = re.compile(
     r"(?:\n\n)?\.\.\.\[该工具执行结果已被压缩 \d+ tokens\]\.\.\.(?:\n\n)?"
@@ -367,19 +366,14 @@ def _validate_tool_output_compact_tokens(tokens) -> int:
     return tokens
 
 
-def _validate_partial_compact_percentages(min_percent, max_percent) -> tuple[int, int]:
-    if (
-        isinstance(min_percent, bool)
-        or not isinstance(min_percent, int)
-        or isinstance(max_percent, bool)
-        or not isinstance(max_percent, int)
-    ):
-        raise ValueError("partial compaction percentages must be integers")
-    if not 0 < min_percent < max_percent < 100:
+def _validate_partial_compact_min_percent(min_percent) -> int:
+    if isinstance(min_percent, bool) or not isinstance(min_percent, int):
+        raise ValueError("partial compaction minimum percent must be an integer")
+    if not 0 < min_percent < 100:
         raise ValueError(
-            "partial compaction percentages must satisfy 0 < minimum < maximum < 100"
+            "partial compaction minimum percent must satisfy 0 < minimum < 100"
         )
-    return min_percent, max_percent
+    return min_percent
 
 
 def _load_memory_config_from_disk() -> dict:
@@ -526,35 +520,26 @@ def set_tool_output_compact_tokens(tokens: int) -> int:
     return tokens
 
 
-def get_partial_compact_percentages() -> tuple[int, int]:
+def get_partial_compact_min_percent() -> int:
     data = _load_memory_config_from_disk()
     min_percent = data.get("partial_compact_min_percent", DEFAULT_PARTIAL_COMPACT_MIN_PERCENT)
-    max_percent = data.get("partial_compact_max_percent", DEFAULT_PARTIAL_COMPACT_MAX_PERCENT)
     try:
-        percentages = _validate_partial_compact_percentages(min_percent, max_percent)
+        value = _validate_partial_compact_min_percent(min_percent)
     except ValueError:
-        return DEFAULT_PARTIAL_COMPACT_MIN_PERCENT, DEFAULT_PARTIAL_COMPACT_MAX_PERCENT
+        return DEFAULT_PARTIAL_COMPACT_MIN_PERCENT
 
     missing_values = {}
     if "partial_compact_min_percent" not in data:
         missing_values["partial_compact_min_percent"] = min_percent
-    if "partial_compact_max_percent" not in data:
-        missing_values["partial_compact_max_percent"] = max_percent
     if missing_values:
         _write_memory_config_fields(missing_values)
-    return percentages
+    return value
 
 
-def set_partial_compact_percentages(
-        min_percent: int,
-        max_percent: int,
-) -> tuple[int, int]:
-    percentages = _validate_partial_compact_percentages(min_percent, max_percent)
-    _write_memory_config_fields({
-        "partial_compact_min_percent": percentages[0],
-        "partial_compact_max_percent": percentages[1],
-    })
-    return percentages
+def set_partial_compact_min_percent(min_percent: int) -> int:
+    value = _validate_partial_compact_min_percent(min_percent)
+    _write_memory_config_field("partial_compact_min_percent", value)
+    return value
 
 
 def get_memory_recall_window_size() -> int:
@@ -1359,9 +1344,26 @@ def _compact_tool_output_text(text: str) -> str:
     )
 
 
-def compact_tool_outputs(messages: list[dict]) -> bool:
+def compact_tool_outputs(
+        messages: list[dict],
+        *,
+        context_token_limit: int | None = None,
+        current_context_tokens: int | None = None,
+) -> bool:
     candidate = copy.deepcopy(messages)
-    protected_start = _protected_history_start(candidate)
+    over_context_limit = (
+        context_token_limit is not None
+        and current_context_tokens is not None
+        and current_context_tokens > context_token_limit
+    )
+    if over_context_limit:
+        groups = _conversation_groups(candidate)
+        if not groups:
+            return False
+        last_group = groups[-1]
+        protected_start = last_group[0] if not last_group[2] else len(candidate)
+    else:
+        protected_start = _protected_history_start(candidate)
     if protected_start <= 0:
         return False
 
@@ -1402,20 +1404,27 @@ def _select_partial_compaction_range(
         current_context_tokens: int,
 ) -> tuple[int, int] | None:
     complete_groups = [group for group in _conversation_groups(messages) if group[2]]
-    candidates = complete_groups[:-1]
-    if not candidates:
-        return None
-
-    first_start = candidates[0][0]
-    min_percent, max_percent = get_partial_compact_percentages()
+    min_percent = get_partial_compact_min_percent()
     over_context_limit = current_context_tokens > context_token_limit
-    compaction_base_tokens = current_context_tokens if over_context_limit else context_token_limit
-    for _, end, _ in candidates:
-        accumulated_tokens = estimate_tokens(messages[first_start:end])
-        if accumulated_tokens * 100 < compaction_base_tokens * min_percent:
-            continue
-        if not over_context_limit and accumulated_tokens * 100 > context_token_limit * max_percent:
+
+    if not over_context_limit:
+        candidates = complete_groups[:-1]
+        if not candidates:
             return None
+        first_start = candidates[0][0]
+        end = candidates[-1][1]
+        accumulated_tokens = estimate_tokens(messages[first_start:end])
+        if accumulated_tokens * 100 < context_token_limit * min_percent:
+            return None
+        return first_start, end
+
+    if not complete_groups:
+        return None
+    first_start = complete_groups[0][0]
+    for _, end, _ in complete_groups:
+        accumulated_tokens = estimate_tokens(messages[first_start:end])
+        if accumulated_tokens * 100 < current_context_tokens * min_percent:
+            continue
         return first_start, end
     return None
 

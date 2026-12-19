@@ -539,7 +539,7 @@ def test_compact_emits_tool_output_start_and_end_events(tmp_path, monkeypatch):
         "estimate_tokens",
         lambda *args, **kwargs: next(token_values),
     )
-    monkeypatch.setattr(runtime_module, "compact_tool_outputs", lambda messages: True)
+    monkeypatch.setattr(runtime_module, "compact_tool_outputs", lambda messages, **kwargs: True)
 
     asyncio.run(runtime._compact([]))
 
@@ -597,7 +597,7 @@ def test_compact_emits_partial_summary_memory_and_end_events(tmp_path, monkeypat
     monkeypatch.setattr(
         runtime_module,
         "compact_tool_outputs",
-        lambda messages: pytest.fail("layer 1 must not run after partial success"),
+        lambda messages, **kwargs: pytest.fail("layer 1 must not run after partial success"),
     )
 
     asyncio.run(runtime._compact([]))
@@ -645,7 +645,7 @@ def test_compact_falls_back_to_tool_output_after_partial_failure(tmp_path, monke
         lambda *args, **kwargs: next(token_values),
     )
     monkeypatch.setattr(runtime_module, "partial_compact", failing_partial_compact)
-    monkeypatch.setattr(runtime_module, "compact_tool_outputs", lambda messages: True)
+    monkeypatch.setattr(runtime_module, "compact_tool_outputs", lambda messages, **kwargs: True)
 
     asyncio.run(runtime._compact([]))
 
@@ -678,7 +678,7 @@ def test_compact_reports_skipped_partial_before_tool_output_fallback(tmp_path, m
         lambda *args, **kwargs: next(token_values),
     )
     monkeypatch.setattr(runtime_module, "partial_compact", no_range)
-    monkeypatch.setattr(runtime_module, "compact_tool_outputs", lambda messages: False)
+    monkeypatch.setattr(runtime_module, "compact_tool_outputs", lambda messages, **kwargs: False)
 
     asyncio.run(runtime._compact([]))
 

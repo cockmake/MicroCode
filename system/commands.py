@@ -78,7 +78,7 @@ from utils.memory import (
     get_memory_pre_recall,
     get_memory_recall_window_size,
     get_memory_size,
-    get_partial_compact_percentages,
+    get_partial_compact_min_percent,
     get_tool_output_compact_tokens,
     list_long_term_memories,
     manual_memory_update,
@@ -88,7 +88,7 @@ from utils.memory import (
     set_memory_pre_recall,
     set_memory_recall_window_size,
     set_memory_size,
-    set_partial_compact_percentages,
+    set_partial_compact_min_percent,
     set_tool_output_compact_tokens,
 )
 from utils.memory_catalog import sort_memory_records
@@ -1431,7 +1431,7 @@ MCP 配置文件位于 `{paths.mcp_config_file()}`。服务名是唯一标识；
 
         model_manager = get_model_manager()
         tool_output_threshold, partial_threshold = get_compaction_thresholds()
-        partial_min_percent, partial_max_percent = get_partial_compact_percentages()
+        partial_min_percent = get_partial_compact_min_percent()
         current_values = {
             "context_length": get_context_length(),
             "memory_size": get_memory_size(),
@@ -1439,7 +1439,6 @@ MCP 配置文件位于 `{paths.mcp_config_file()}`。服务名是唯一标识；
             "partial_compact_threshold": partial_threshold,
             "tool_output_compact_tokens": get_tool_output_compact_tokens(),
             "partial_compact_min_percent": partial_min_percent,
-            "partial_compact_max_percent": partial_max_percent,
             "memory_recall_window_size": get_memory_recall_window_size(),
             "memory_pre_recall": get_memory_pre_recall(),
             "memory_recall_model_key": model_manager.memory_recall_model_key if model_manager else None,
@@ -1480,10 +1479,7 @@ MCP 配置文件位于 `{paths.mcp_config_file()}`。服务名是唯一标识；
             result["partial_compact_threshold"],
         )
         set_tool_output_compact_tokens(result["tool_output_compact_tokens"])
-        set_partial_compact_percentages(
-            result["partial_compact_min_percent"],
-            result["partial_compact_max_percent"],
-        )
+        set_partial_compact_min_percent(result["partial_compact_min_percent"])
         set_memory_recall_window_size(result["memory_recall_window_size"])
         set_memory_pre_recall(result["memory_pre_recall"])
         if model_manager is not None:
@@ -1498,7 +1494,7 @@ MCP 配置文件位于 `{paths.mcp_config_file()}`。服务名是唯一标识；
             f"  tool_output_compact_threshold: {result['tool_output_compact_threshold']}%\n"
             f"  partial_compact_threshold: {result['partial_compact_threshold']}%\n"
             f"  tool_output_compact_tokens: {result['tool_output_compact_tokens']}\n"
-            f"  partial_compact_range: {result['partial_compact_min_percent']}%-{result['partial_compact_max_percent']}%\n"
+            f"  partial_compact_min_percent: {result['partial_compact_min_percent']}%\n"
             f"  memory_recall_window_size: {result['memory_recall_window_size']}\n"
             f"  memory_pre_recall: {'开启' if result['memory_pre_recall'] else '关闭'}\n"
             f"  memory_management_model: {recall_model_text}",

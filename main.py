@@ -522,7 +522,11 @@ async def _agent_loop_with_client(
                     TuiRegion.BACKGROUND,
                     "[bold yellow]↩️ 第二层局部摘要压缩未提交，回退执行第一层工具输出裁剪。[/bold yellow]",
                 )
-                tool_outputs_compacted = compact_tool_outputs(messages)
+                tool_outputs_compacted = compact_tool_outputs(
+                    messages,
+                    context_token_limit=context_token_limit,
+                    current_context_tokens=initial_context_tokens,
+                )
                 if tool_outputs_compacted:
                     post_tui(
                         TuiRegion.BACKGROUND,
@@ -538,7 +542,11 @@ async def _agent_loop_with_client(
                 TuiRegion.BACKGROUND,
                 "[bold yellow]⚡️ 已触发第一层工具输出裁剪。[/bold yellow]",
             )
-            tool_outputs_compacted = compact_tool_outputs(messages)
+            tool_outputs_compacted = compact_tool_outputs(
+                messages,
+                context_token_limit=context_token_limit,
+                current_context_tokens=initial_context_tokens,
+            )
             if tool_outputs_compacted:
                 post_tui(
                     TuiRegion.BACKGROUND,
@@ -775,6 +783,8 @@ async def _agent_loop_with_client(
         if not has_tool_call and stop_reason != "pause_turn":
             break
 
+        _update_simple_request_elapsed_title()
+
     restore_temporary_query_to_input()
     set_temporary_query_enabled(False)
     clear_temporary_query()
@@ -830,12 +840,16 @@ def _terminal_title_supported() -> bool:
     return bool(sys.stdout.isatty() or sys.stderr.isatty())
 
 
-def _update_terminal_title(*, running: bool = False) -> None:
+def _update_terminal_title(*, running: bool = False, elapsed_seconds: int | None = None) -> None:
     if not _terminal_title_supported():
         return
     title = _get_current_conversation_title()
     base = f"MakeCode · {title}" if title else "MakeCode"
-    set_terminal_title(f"⏳ {base}" if running else base)
+    if running:
+        prefix = f"⏳ {elapsed_seconds}s · " if elapsed_seconds is not None else "⏳ "
+        set_terminal_title(f"{prefix}{base}")
+        return
+    set_terminal_title(base)
 
 
 def _refresh_workspace_state() -> None:
@@ -1088,7 +1102,7 @@ def _get_previous_assistant_content(history: list) -> str:
 
 
 async def _process_user_query(query: str, history: list, command_handler: CommandHandler) -> str | None:
-    global _pending_title, _PENDING_UPDATE_EXE_PATH, _last_query_ran_agent
+    global _pending_title, _PENDING_UPDATE_EXE_PATH, _last_query_ran_agent, _simple_turn_started_at
 
     query = query.strip()
     if not query:
@@ -1117,6 +1131,7 @@ async def _process_user_query(query: str, history: list, command_handler: Comman
         try:
             set_agent_loop_active(True)
             if cli_module.SIMPLE_MODE:
+                _simple_turn_started_at = time.perf_counter()
                 _update_terminal_title(running=True)
             _ensure_active_conversation()
             skip_memory_recall = command_result.skip_memory_recall or not get_memory_pre_recall()
@@ -1155,6 +1170,7 @@ async def _process_user_query(query: str, history: list, command_handler: Comman
         finally:
             set_agent_loop_active(False)
             if cli_module.SIMPLE_MODE:
+                _simple_turn_started_at = None
                 _update_terminal_title()
         notify_turn_completed()
         _apply_pending_title()
@@ -1186,8 +1202,8 @@ def _model_setup_needed() -> bool:
     return model_manager is not None and not model_manager.is_configured()
 
 
-_SIMPLE_STATUS_TICK_INTERVAL = 5.0
 _last_query_ran_agent = False
+_simple_turn_started_at: float | None = None
 
 
 def _format_token_count(value: int) -> str:
@@ -1196,10 +1212,11 @@ def _format_token_count(value: int) -> str:
     return str(value)
 
 
-def _simple_status_ticker(started: float, stop_event: threading.Event) -> None:
-    while not stop_event.wait(_SIMPLE_STATUS_TICK_INTERVAL):
-        elapsed = int(time.perf_counter() - started)
-        post_tui(TuiRegion.STATUS, f"⏳ 运行中… {elapsed}s")
+def _update_simple_request_elapsed_title() -> None:
+    if not cli_module.SIMPLE_MODE or _simple_turn_started_at is None:
+        return
+    elapsed = int(time.perf_counter() - _simple_turn_started_at)
+    _update_terminal_title(running=True, elapsed_seconds=elapsed)
 
 
 def _render_simple_turn_summary(
@@ -1375,12 +1392,6 @@ def _run_simple_main(
             post_tui(TuiRegion.CONTENT, render_content_user_message(query))
         turn_started = time.perf_counter()
         history_start = len(history)
-        stop_status_ticker = threading.Event()
-        threading.Thread(
-            target=_simple_status_ticker,
-            args=(turn_started, stop_status_ticker),
-            daemon=True,
-        ).start()
         try:
             # prompt_toolkit 或第三方组件可能改写 SIGINT；进入 Agent 前恢复取消处理器。
             _install_sigint_handler()
@@ -1392,8 +1403,6 @@ def _run_simple_main(
             post_tui(TuiRegion.CONTENT, "[yellow]⚠️ 已取消当前响应[/yellow]")
             _update_terminal_title()
             continue
-        finally:
-            stop_status_ticker.set()
         _update_terminal_title()
         if _last_query_ran_agent:
             _render_simple_turn_summary(

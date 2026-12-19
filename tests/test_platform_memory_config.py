@@ -502,10 +502,11 @@ def test_memory_config_ignores_legacy_workspace_file_when_shared_file_is_missing
     memory._reset_memory_config_cache()
 
     assert memory.get_context_length() == memory.DEFAULT_CONTEXT_LENGTH
-    assert memory.get_partial_compact_percentages() == (70, 99)
+    assert memory.get_partial_compact_min_percent() == 70
     saved = json.loads(memory.MEMORY_CONFIG_FILE.read_text(encoding="utf-8"))
     assert saved["context_length"] == memory.DEFAULT_CONTEXT_LENGTH
     assert saved["partial_compact_min_percent"] == 70
+    assert "partial_compact_max_percent" not in saved
     assert json.loads(legacy_config.read_text(encoding="utf-8")) == {"context_length": 111}
 
 
@@ -520,11 +521,11 @@ def test_memory_config_reads_latest_disk_values_and_preserves_existing_fields(tm
     assert memory.get_context_token_limit() == 400 * 1024
     assert memory.get_compaction_thresholds() == (75, 90)
     assert memory.get_tool_output_compact_tokens() == 1500
-    assert memory.get_partial_compact_percentages() == (70, 99)
+    assert memory.get_partial_compact_min_percent() == 70
     assert memory.set_context_length(300) == 300
     assert memory.set_compaction_thresholds(65, 85) == (65, 85)
     assert memory.set_tool_output_compact_tokens(2400) == 2400
-    assert memory.set_partial_compact_percentages(25, 45) == (25, 45)
+    assert memory.set_partial_compact_min_percent(25) == 25
 
     saved = json.loads(config_file.read_text(encoding="utf-8"))
     assert saved["memory_size"] == 9
@@ -535,7 +536,7 @@ def test_memory_config_reads_latest_disk_values_and_preserves_existing_fields(tm
     assert saved["partial_compact_threshold"] == 85
     assert saved["tool_output_compact_tokens"] == 2400
     assert saved["partial_compact_min_percent"] == 25
-    assert saved["partial_compact_max_percent"] == 45
+    assert "partial_compact_max_percent" not in saved
 
     config_file.write_text(json.dumps({
         "memory_size": 11,
@@ -556,7 +557,7 @@ def test_memory_config_reads_latest_disk_values_and_preserves_existing_fields(tm
     assert memory.get_context_token_limit() == 256 * 1024
     assert memory.get_compaction_thresholds() == (60, 80)
     assert memory.get_tool_output_compact_tokens() == 3200
-    assert memory.get_partial_compact_percentages() == (20, 40)
+    assert memory.get_partial_compact_min_percent() == 20
     assert memory.set_memory_recall_window_size(5) == 5
     assert memory.set_memory_pre_recall(True) is True
 
@@ -633,16 +634,16 @@ def test_tool_output_compact_tokens_require_positive_even_integer(tmp_path, monk
     assert json.loads(config_file.read_text(encoding="utf-8")) == {"memory_size": 9}
 
 
-@pytest.mark.parametrize("minimum,maximum", [(0, 50), (30, 30), (50, 30), (30, 100), (30.0, 50)])
-def test_partial_compact_percentages_require_ordered_integer_percentages(
-        tmp_path, monkeypatch, minimum, maximum,
+@pytest.mark.parametrize("minimum", [0, 100, -1, 30.0, True])
+def test_partial_compact_min_percent_requires_integer_percentage(
+        tmp_path, monkeypatch, minimum,
 ):
     config_file = tmp_path / "memory_config.json"
     monkeypatch.setattr(memory, "MEMORY_CONFIG_FILE", config_file)
     config_file.write_text(json.dumps({"memory_size": 9}), encoding="utf-8")
 
-    with pytest.raises(ValueError, match="partial compaction percentages"):
-        memory.set_partial_compact_percentages(minimum, maximum)
+    with pytest.raises(ValueError, match="partial compaction minimum percent"):
+        memory.set_partial_compact_min_percent(minimum)
 
     assert json.loads(config_file.read_text(encoding="utf-8")) == {"memory_size": 9}
 
@@ -671,7 +672,7 @@ def test_memory_config_modal_includes_compaction_threshold_fields():
     assert fields["partial_compact_threshold"]["input_id"] == "memory-config-partial-compact-threshold"
     assert fields["tool_output_compact_tokens"]["input_id"] == "memory-config-tool-output-compact-tokens"
     assert fields["partial_compact_min_percent"]["input_id"] == "memory-config-partial-compact-min-percent"
-    assert fields["partial_compact_max_percent"]["input_id"] == "memory-config-partial-compact-max-percent"
+    assert "partial_compact_max_percent" not in fields
     assert "keep_recent_tool_call" not in fields
     assert fields["memory_recall_window_size"]["input_id"] == "memory-config-memory-recall-window-size"
     assert "memory_pre_recall" not in fields
@@ -685,7 +686,6 @@ def test_memory_config_modal_requires_second_compaction_threshold_to_be_greater(
         "partial_compact_threshold": 70,
         "tool_output_compact_tokens": 2000,
         "partial_compact_min_percent": 30,
-        "partial_compact_max_percent": 50,
         "memory_recall_window_size": 3,
     }
     modal = MemoryConfigModal(values)
@@ -709,7 +709,6 @@ def _memory_config_modal_values(**overrides):
         "partial_compact_threshold": 90,
         "tool_output_compact_tokens": 2000,
         "partial_compact_min_percent": 30,
-        "partial_compact_max_percent": 50,
         "memory_recall_window_size": 3,
         "memory_pre_recall": True,
     }
@@ -738,11 +737,10 @@ def test_memory_config_modal_requires_even_tool_output_compact_tokens():
     show_error.assert_called_once_with("第一层压缩后保留总 tokens（偶数） 必须是正偶数。")
 
 
-def test_memory_config_modal_requires_ordered_partial_compact_range():
+def test_memory_config_modal_requires_partial_compact_min_percent_in_range():
     modal, inputs = _collect_memory_config_values(
         _memory_config_modal_values(
-            partial_compact_min_percent=50,
-            partial_compact_max_percent=30,
+            partial_compact_min_percent=100,
         )
     )
 
@@ -750,7 +748,7 @@ def test_memory_config_modal_requires_ordered_partial_compact_range():
             patch.object(modal, "_show_error") as show_error:
         assert modal._collect_values() is None
 
-    show_error.assert_called_once_with("第二层可压缩落点必须满足 0 < 下限 < 上限 < 100。")
+    show_error.assert_called_once_with("第二层可压缩落点下限必须满足 0 < 下限 < 100。")
 
 
 def test_memory_config_modal_collects_memory_pre_recall_toggle():
@@ -987,7 +985,7 @@ async def test_memory_config_modal_keeps_all_fields_reachable_on_short_terminal(
         dialog = modal.query_one("#memory-config-dialog", VerticalScroll)
 
         assert dialog.max_scroll_y > 0
-        assert modal.query_one("#memory-config-partial-compact-max-percent", Input)
+        assert modal.query_one("#memory-config-partial-compact-min-percent", Input)
         assert modal.query_one("#memory-config-apply", Button)
         child_ids = [child.id for child in dialog.children]
         assert child_ids.index("memory-config-choose-recall-model") < child_ids.index(
@@ -996,10 +994,7 @@ async def test_memory_config_modal_keeps_all_fields_reachable_on_short_terminal(
         assert child_ids.index("memory-config-choose-recall-model") < child_ids.index(
             "memory-config-partial-compact-min-percent"
         )
-        assert child_ids.index("memory-config-choose-recall-model") < child_ids.index(
-            "memory-config-partial-compact-max-percent"
-        )
-        assert child_ids.index("memory-config-partial-compact-max-percent") < child_ids.index(
+        assert child_ids.index("memory-config-partial-compact-min-percent") < child_ids.index(
             "memory-config-memory-pre-recall"
         )
         assert child_ids.index("memory-config-memory-pre-recall") < child_ids.index(
@@ -3950,6 +3945,56 @@ def test_tool_output_compaction_is_transactional_idempotent_and_protects_latest_
     assert messages == first_result
 
 
+def test_tool_output_compaction_over_context_limit_also_compacts_last_complete_group():
+    old_output = "甲" * 1200 + "乙" * 1200
+    latest_output = "中" * 2400
+    messages = [
+        {"role": "system", "content": "system"},
+        {"role": "user", "content": "old request"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{
+                "id": "call_old",
+                "type": "function",
+                "function": {"name": "Read", "arguments": '{"path":"old"}'},
+            }],
+            "message_metadata": {
+                "source_format": "anthropic",
+                "source_model": "claude-test",
+                "native_blocks": [{"type": "tool_use", "id": "call_old"}],
+            },
+        },
+        {"role": "tool", "tool_call_id": "call_old", "name": "Read", "content": old_output},
+        {"role": "assistant", "content": "old done"},
+        {"role": "user", "content": "latest request"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{
+                "id": "call_latest",
+                "type": "function",
+                "function": {"name": "Read", "arguments": '{"path":"latest"}'},
+            }],
+            "message_metadata": {
+                "source_format": "anthropic",
+                "source_model": "claude-test",
+                "native_blocks": [{"type": "tool_use", "id": "call_latest"}],
+            },
+        },
+        {"role": "tool", "tool_call_id": "call_latest", "name": "Read", "content": latest_output},
+        {"role": "assistant", "content": "latest done"},
+        {"role": "user", "content": "current orphan request"},
+    ]
+
+    assert memory.compact_tool_outputs(messages, context_token_limit=100, current_context_tokens=200) is True
+    assert "[该工具执行结果已被压缩" in messages[3]["content"]
+    assert "[该工具执行结果已被压缩" in messages[7]["content"]
+    assert "native_blocks" not in messages[2]["message_metadata"]
+    assert "native_blocks" not in messages[6]["message_metadata"]
+    assert messages[-1] == {"role": "user", "content": "current orphan request"}
+
+
 def test_tool_output_compaction_includes_pretruncation_marker_in_payload():
     marker = "\n\n[...此处省略 6000 tokens...]\n\n"
     pretruncated = "甲" * 4000 + marker + "乙" * 4000
@@ -4089,9 +4134,10 @@ def test_conversation_groups_keep_leading_users_together_and_identify_orphan_use
     (29, None),
     (30, (1, 3)),
     (50, (1, 3)),
-    (51, None),
+    (51, (1, 3)),
+    (99, (1, 3)),
 ])
-def test_partial_compaction_range_must_be_between_thirty_and_fifty_percent(selected_tokens, expected):
+def test_partial_compaction_range_uses_minimum_percent_without_maximum(selected_tokens, expected):
     messages = [
         {"role": "system", "content": "system"},
         {"role": "user", "content": "old"},
@@ -4101,7 +4147,7 @@ def test_partial_compaction_range_must_be_between_thirty_and_fifty_percent(selec
         {"role": "user", "content": "orphan"},
     ]
 
-    with patch.object(memory, "get_partial_compact_percentages", return_value=(30, 50)), \
+    with patch.object(memory, "get_partial_compact_min_percent", return_value=30), \
             patch.object(memory, "estimate_tokens", return_value=selected_tokens):
         assert memory._select_partial_compaction_range(messages, 100, 100) == expected
 
@@ -4116,20 +4162,20 @@ def test_partial_compaction_range_over_context_limit_uses_current_context_minimu
         {"role": "user", "content": "orphan"},
     ]
 
-    with patch.object(memory, "get_partial_compact_percentages", return_value=(30, 50)), \
+    with patch.object(memory, "get_partial_compact_min_percent", return_value=30), \
             patch.object(memory, "estimate_tokens", return_value=59):
         assert memory._select_partial_compaction_range(messages, 100, 200) is None
 
-    with patch.object(memory, "get_partial_compact_percentages", return_value=(30, 50)), \
+    with patch.object(memory, "get_partial_compact_min_percent", return_value=30), \
             patch.object(memory, "estimate_tokens", return_value=60):
         assert memory._select_partial_compaction_range(messages, 100, 200) == (1, 3)
 
-    with patch.object(memory, "get_partial_compact_percentages", return_value=(30, 50)), \
+    with patch.object(memory, "get_partial_compact_min_percent", return_value=30), \
             patch.object(memory, "estimate_tokens", return_value=61):
         assert memory._select_partial_compaction_range(messages, 100, 101) == (1, 3)
 
 
-def test_partial_compaction_range_uses_configured_percentages():
+def test_partial_compaction_range_uses_configured_minimum_percent():
     messages = [
         {"role": "system", "content": "system"},
         {"role": "user", "content": "old"},
@@ -4138,13 +4184,13 @@ def test_partial_compaction_range_uses_configured_percentages():
         {"role": "assistant", "content": "latest answer"},
     ]
 
-    with patch.object(memory, "get_partial_compact_percentages", return_value=(20, 40)), \
+    with patch.object(memory, "get_partial_compact_min_percent", return_value=20), \
             patch.object(memory, "estimate_tokens", return_value=20):
         assert memory._select_partial_compaction_range(messages, 100, 100) == (1, 3)
 
-    with patch.object(memory, "get_partial_compact_percentages", return_value=(20, 40)), \
+    with patch.object(memory, "get_partial_compact_min_percent", return_value=20), \
             patch.object(memory, "estimate_tokens", return_value=41):
-        assert memory._select_partial_compaction_range(messages, 100, 100) is None
+        assert memory._select_partial_compaction_range(messages, 100, 100) == (1, 3)
 
 
 def test_partial_compaction_range_accumulates_oldest_complete_groups_only():
@@ -4162,9 +4208,45 @@ def test_partial_compaction_range_accumulates_oldest_complete_groups_only():
     def token_count(selected_messages, tools_definition=None):
         return 20 if len(selected_messages) == 2 else 35
 
-    with patch.object(memory, "get_partial_compact_percentages", return_value=(30, 50)), \
+    with patch.object(memory, "get_partial_compact_min_percent", return_value=30), \
             patch.object(memory, "estimate_tokens", side_effect=token_count):
         assert memory._select_partial_compaction_range(messages, 100, 100) == (1, 5)
+
+
+def test_partial_compaction_range_compresses_all_older_groups_before_latest_complete():
+    messages = [
+        {"role": "system", "content": "system"},
+        {"role": "user", "content": "old one"},
+        {"role": "assistant", "content": "answer one"},
+        {"role": "user", "content": "old two"},
+        {"role": "assistant", "content": "answer two"},
+        {"role": "user", "content": "latest"},
+        {"role": "assistant", "content": "latest answer"},
+        {"role": "user", "content": "orphan"},
+    ]
+
+    with patch.object(memory, "get_partial_compact_min_percent", return_value=30), \
+            patch.object(memory, "estimate_tokens", return_value=80):
+        assert memory._select_partial_compaction_range(messages, 100, 100) == (1, 5)
+
+
+def test_partial_compaction_range_over_limit_includes_last_complete_group():
+    messages = [
+        {"role": "system", "content": "system"},
+        {"role": "user", "content": "old"},
+        {"role": "assistant", "content": "old answer"},
+        {"role": "user", "content": "latest"},
+        {"role": "assistant", "content": "latest answer"},
+        {"role": "user", "content": "orphan"},
+    ]
+
+    def token_count(selected_messages, tools_definition=None):
+        return 40 if len(selected_messages) == 2 else 80
+
+    with patch.object(memory, "get_partial_compact_min_percent", return_value=30), \
+            patch.object(memory, "estimate_tokens", side_effect=token_count):
+        assert memory._select_partial_compaction_range(messages, 100, 100) == (1, 3)
+        assert memory._select_partial_compaction_range(messages, 100, 200) == (1, 5)
 
 
 @pytest.mark.anyio
@@ -6845,7 +6927,11 @@ async def test_agent_loop_falls_back_to_tool_output_compaction_when_partial_comp
         committed = await main_module.agent_loop(messages, llm_client=Mock())
 
     assert committed is False
-    compact_tool_outputs.assert_called_once_with(messages)
+    compact_tool_outputs.assert_called_once_with(
+        messages,
+        context_token_limit=100,
+        current_context_tokens=90,
+    )
 
 
 @pytest.mark.anyio

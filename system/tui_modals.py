@@ -4945,10 +4945,6 @@ class MemoryConfigModal(ClosableModalScreen[str | dict[str, Any]]):
             "label": "第二层可压缩落点下限（%）",
             "input_id": "memory-config-partial-compact-min-percent",
         },
-        "partial_compact_max_percent": {
-            "label": "第二层可压缩落点上限（%）",
-            "input_id": "memory-config-partial-compact-max-percent",
-        },
         "memory_recall_window_size": {
             "label": "记忆召回抑制窗口大小",
             "input_id": "memory-config-memory-recall-window-size",
@@ -4988,7 +4984,6 @@ class MemoryConfigModal(ClosableModalScreen[str | dict[str, Any]]):
             for field in (
                 "tool_output_compact_tokens",
                 "partial_compact_min_percent",
-                "partial_compact_max_percent",
             ):
                 meta = self._FIELDS[field]
                 yield Label(f"{meta['label']} ({field})", classes="memory-config-label")
@@ -5075,9 +5070,8 @@ class MemoryConfigModal(ClosableModalScreen[str | dict[str, Any]]):
             self._show_error("压缩阈值必须满足 0 < 第一层阈值 < 第二层阈值 < 100。")
             return None
         partial_min_percent = values["partial_compact_min_percent"]
-        partial_max_percent = values["partial_compact_max_percent"]
-        if not 0 < partial_min_percent < partial_max_percent < 100:
-            self._show_error("第二层可压缩落点必须满足 0 < 下限 < 上限 < 100。")
+        if not 0 < partial_min_percent < 100:
+            self._show_error("第二层可压缩落点下限必须满足 0 < 下限 < 100。")
             return None
         values["memory_pre_recall"] = bool(self._values.get("memory_pre_recall", False))
         values["memory_recall_model_key"] = self._values.get("memory_recall_model_key")

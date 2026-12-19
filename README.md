@@ -377,7 +377,7 @@ MakeCode 采用 **Textual** 构建的多面板 TUI，将智能体输出路由到
 - **智能截断策略**：当控制台输出过长时，保留开头 50 行 + 结尾 250 行，避免丢失关键信息
 - **两阶段流式渲染**：独立 `stream_render.py` 模块，Reasoning 思考过程采用原生 append 模式配合 dim 样式（极致性能无闪烁），Text 正文采用带节流（Throttle）的 Live + Markdown 实时渲染，支持代码块接力渲染
 - **终端类型适配**：自动检测并适配不同终端环境（Rich / tqdm / 纯终端）
-- **完成提醒与终端标题状态**：回合结束时发出终端响铃与 OSC 9 / OSC 777 通知，AskUser 与子代理确认等需要用户操作的场景同样提醒（Windows 使用任务栏闪烁）；运行期间终端标题带 `⏳` 前缀，结束后恢复会话标题
+- **完成提醒与终端标题状态**：回合结束时发出终端响铃与 OSC 9 / OSC 777 通知，AskUser 与子代理确认等需要用户操作的场景同样提醒（Windows 使用任务栏闪烁）；运行期间终端标题带 `⏳` 前缀，simple 模式还会在每次 Agent 循环结束（LLM 请求与工具处理完成后）时在标题中更新本轮累计已用时间，结束后恢复会话标题
 
 #### Sub-Agent 控制台输出控制
 
@@ -938,7 +938,7 @@ MakeCode.exe --mcp-add fs -- npx -y @modelcontextprotocol/server-filesystem .
 
 `--models-list`、`--mcp-list`、`--skills-list`、`--memory-list`、`--session-json` 和 `--check-update` 都是只读命令，不创建模型客户端、不连接 MCP，也不启动 TUI。`--session-json` 接受 `conv_...`、32 位十六进制或标准 UUID。`--mcp-add` 只修改配置并将新服务保持为禁用状态，不连接服务。`--update` 复用 TUI `/update` 的 HTTPS 下载、size/SHA256 校验与事务替换流程；默认必须在终端确认，非交互环境需显式传入 `-y`/`--yes`。它支持冻结版 Windows X64、Linux X64、Linux ARM64 和 macOS ARM64；源码运行仍需手动更新。
 
-`--simple` 不会退出，而是以纯终端模式启动交互循环：不启动 Textual TUI，输出按事件顺序直接渲染到 stdout，适合对 TUI 终端控制序列支持不佳的环境。该模式只输出已完成的 Markdown 段落（不逐帧刷新尾部）；运行期间显示当前阶段状态（如生成、推理、工具执行）与每 5 秒的已用时间提示，工具执行期间实时输出增量输出（如终端命令的 stdout/stderr，暗色文本，工具结束时补换行），每轮结束输出耗时、输入/输出 token、缓存命中、上下文占比以及当前模型、协议与端点域名摘要；HITL、AskUser、`/load` 选择等交互会降级为终端菜单或文本输入；`/models`、`/skills-list`、`/memory-panel`、`/memory-config`、`/mcp-switch`、`/extra-tools`、`/copy`、`/layout`、`/title`、`/status`、`/tokens`、`/release-notes` 等管理命令均可在简单模式下直接使用。菜单支持方向键（包括小键盘方向键）选择，输入框支持左右移动光标、上下键跨行移动，并在首/末行继续翻阅历史；主输入是多行编辑框，支持 Ctrl+N 在光标处换行、Backspace/Delete 删除换行、Ctrl+V/Ctrl+O 附加剪贴板图片，也可直接粘贴图片文件路径，多行粘贴会保留换行，图片占位符可按整块删除或用方向键跳过；Tab 可补全斜杠命令、`/cd` 目录和启动工作目录，补全菜单可用上下键选择候选项且不会改动输入框的对话历史；Ctrl+P 切换计划/执行，Ctrl+C 取消当前输入（退出使用 `/quit`），Agent 运行期间按 Ctrl+G 可追加临时指令，临时指令输入框同样支持 Ctrl+V/Ctrl+O 附加剪贴板图片；会话标题加载或生成后会同步更新终端标题，运行期间终端标题带 `⏳` 运行状态前缀，回合结束时发出终端响铃与 OSC 9/OSC 777 完成提醒。可与 `--load` 组合：
+`--simple` 不会退出，而是以纯终端模式启动交互循环：不启动 Textual TUI，输出按事件顺序直接渲染到 stdout，适合对 TUI 终端控制序列支持不佳的环境。该模式只输出已完成的 Markdown 段落（不逐帧刷新尾部）；运行期间显示当前阶段状态（如生成、推理、工具执行），工具执行期间实时输出增量输出（如终端命令的 stdout/stderr，暗色文本，工具结束时补换行），每轮结束输出耗时、输入/输出 token、缓存命中、上下文占比以及当前模型、协议与端点域名摘要；HITL、AskUser、`/load` 选择等交互会降级为终端菜单或文本输入；`/models`、`/skills-list`、`/memory-panel`、`/memory-config`、`/mcp-switch`、`/extra-tools`、`/copy`、`/layout`、`/title`、`/status`、`/tokens`、`/release-notes` 等管理命令均可在简单模式下直接使用。菜单支持方向键（包括小键盘方向键）选择，输入框支持左右移动光标、上下键跨行移动，并在首/末行继续翻阅历史；主输入是多行编辑框，支持 Ctrl+N 在光标处换行、Backspace/Delete 删除换行、Ctrl+V/Ctrl+O 附加剪贴板图片，也可直接粘贴图片文件路径，多行粘贴会保留换行，图片占位符可按整块删除或用方向键跳过；Tab 可补全斜杠命令、`/cd` 目录和启动工作目录，补全菜单可用上下键选择候选项且不会改动输入框的对话历史；Ctrl+P 切换计划/执行，Ctrl+C 取消当前输入（退出使用 `/quit`），Agent 运行期间按 Ctrl+G 可追加临时指令，临时指令输入框同样支持 Ctrl+V/Ctrl+O 附加剪贴板图片；会话标题加载或生成后会同步更新终端标题，运行期间终端标题带 `⏳` 运行状态前缀并在每个 Agent 循环结束（LLM 请求与工具处理完成后）时更新本轮累计已用时间（不写入对话输出），回合结束时发出终端响铃与 OSC 9/OSC 777 完成提醒。可与 `--load` 组合：
 
 ```bash
 python main.py --simple
